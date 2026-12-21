@@ -1,422 +1,402 @@
-# Multi-Tenancy Plan (Phase 1 of Multi-User / Multiplayer)
+# Multi-Tenancy — Implemented State
 
-> **Status:** proposed (2026-07-31). Findings verified by direct code reading
-> (grep for call sites, not just schema inspection) — see "Corrections to
-> initial assumptions" below. Not yet implemented.
+> **Status:** rewritten 2026-11-10 (Phase 6, multi-tenant hardening) to describe
+> what **is implemented**, what is **enforced where**, and what **remains**;
+> updated the same day by the gap-closing pass (owner assertions below the
+> HTTP layer, per-model-call usage accounting and in-turn quota enforcement);
+> updated 2026-11-20 by the UX-1/UX-4 pass (write-tool breadth, blanket-5xx
+> re-raises, strict ingest-job creator match, share-link audit, provider-key
+> encryption gate — see §4 for what is still open);
+> updated 2026-11-25 by the FU-guards pass (the last §4 HTTP-only write
+> families — visual identities, conversations, session-recorder entries,
+> resolutions, GM notes, parties, tone libraries — now assert at the tool
+> boundary, and `OwnerViolationError` crosses the MCP boundary typed — see §4).
+> The original design narrative lives in
+> [MULTI_TENANCY_IMPLEMENTATION.md](MULTI_TENANCY_IMPLEMENTATION.md).
 >
-> This is **phase 1 only**: give each human user their own private
-> campaigns. Real-time multiplayer (multiple humans + one LLM GM in a shared
-> scene) is a separate, larger effort and explicitly out of scope here — see
-> "Phase 2 (multiplayer) — not built here" at the bottom for what would be
-> needed and why it's deferred.
+> **Goal.** A second person can be given an account without being able to read
+> or change the first person's worlds, spend their model budget without limit,
+> or read stored provider keys.
 
-## Context
+## 1. What is implemented
 
-The question driving this doc: can MONITOR become multi-user (each account
-with private workspaces/campaigns) and, eventually, multiplayer? Three
-codebase passes found no hard architectural blocker for either, but very
-different amounts of existing scaffolding:
+### Identity and request security (Phase 1)
 
-- **Multi-tenancy** has a real seam to build on: `Universe → Story →
-  PlaySession → Scene` is already ID-scoped throughout Neo4j/Mongo, and
-  Postgres already has `worlds` / `world_db_bindings` tables that *look*
-  like per-tenant plumbing. But there is **zero** User/Account/auth concept
-  anywhere in the repo, and (verified below) that Postgres plumbing is
-  currently **dead code** — nothing populates or reads it at runtime.
-- **Multiplayer** is a separate, larger effort: the GM ReAct loop and
-  `SceneState` take exactly one `user_input`/`actor_id` per turn with no
-  `speaker_id` concept, and web-backend session state is an unlocked,
-  process-global in-memory dict. Deliberately out of scope for this plan —
-  this doc only builds phase 1, while leaving explicit hooks (an empty
-  `world_collaborators` stub table, untouched WebSocket fanout) so phase 2
-  doesn't require re-migrating the same rows.
+- Accounts, opaque browser sessions (cookie holds the raw token, Postgres stores
+  only its SHA-256 hash), per-user revocable API tokens (`Authorization:
+  Bearer`), Google OAuth, CSRF double-submit, login/signup rate limits, an
+  admin role, and banning.
+- `MONITOR_AUTH_DISABLED=true` resolves every request to a fixed local admin
+  (`monitor_ui.auth.LOCAL_USER_ID`) — a local-development exception only.
 
-This plan covers phase 1: give each user their own private campaigns in the
-web backend (`packages/ui/backend`), plus a public character-card/template
-gallery (character.ai/RisuAI-style) per product decision — campaigns stay
-strictly private, but character templates can be published and personally
-imported by other users.
+### Ownership registry and resolvers (Phases 1–6)
 
-## Decisions made
+- Postgres is the ownership registry: `multiverses.owner_id` and
+  `worlds.owner_id` (`packages/data-layer/src/monitor_data/db/postgres.py`);
+  world-descendant data inherits through the validated `universe_id` chain.
+  `worlds.kind` (`world` | `conversatory`) marks the per-user Conversatory host.
+- `monitor_ui/ownership.py` maps path/query parameter names to ownership
+  resolvers (`_SCOPE_RESOLVERS`) and applies them through
+  `resource_route_guard`, a router-level dependency. Resolvers cover:
+  universe, multiverse (`multiverse_id`, `mv_id`), story, scene, entity,
+  fact/axiom/event, relationship, character sheet, character (standalone card
+  or world entity), chat session, play session, conversation, ingestion job
+  (`job_id`, `ingestion_job_id`), ingest source, proposal, knowledge pack,
+  party, lorebook entry, template (entity **and** character templates),
+  generated asset, prompt collection.
+- Fail closed everywhere: a foreign or missing private ID returns the same
+  generic `404 Not found` as a nonexistent ID; empty owned-ID sets return
+  empty lists, never unscoped fallbacks.
 
-- **D1 — Auth model: full email+password self-serve signup** (not
-  admin-provisioned/invite-only). Signup + login + logout, argon2-hashed
-  passwords, server-side sessions. No email verification flow in phase 1
-  (the `users.email` column supports adding it later without a schema
-  change).
-- **D2 — Isolation model: strict per-user world isolation, PLUS a public
-  template/character-card gallery.** Worlds/campaigns are never shared in
-  phase 1. `EntityTemplate` (the existing NPC-blueprint/character-card
-  concept) gains a `visibility` (`private` default | `public`) field and
-  becomes usable independent of a single `universe_id` (currently
-  `universe_id` is required on every template — becomes optional, so a
-  template can be a personal/library card not yet attached to a world). A
-  new read-only public gallery endpoint lists public templates across all
-  owners; an import action clones a public template into the requesting
-  user's own library or a target universe they own.
-- **D3 — Logical, not physical, multi-tenancy.** Add `owner_id`
-  columns/filters; do NOT wire the dormant `world_db_bindings` table into
-  `db/neo4j.py`/`db/mongodb.py`/`db/qdrant.py` to route to per-tenant
-  physical databases. That's a much larger, separate effort and isn't
-  needed at hobby/small-team scale.
-- **D4 — Ownership lives on Postgres `worlds.owner_id` only**, not
-  duplicated onto the Neo4j `Universe` node. `Story`/`PlaySession`/`Scene`
-  inherit ownership transitively via `universe_id` → `worlds.owner_id`.
-- **D5 — Add `MONITOR_AUTH_DISABLED` dev-mode flag**, default **off**. When
-  explicitly set, every request auto-resolves to a well-known local user, so
-  existing solo self-hosted `docker compose`/`dev.sh` workflows can keep
-  running with zero login friction if the operator opts in. Defaults off so
-  a publicly exposed instance isn't accidentally wide open.
+### Route guards (Phase 6)
 
-## Corrections to initial assumptions (verified by direct code reading)
+- Every router mounts a router-level auth dependency: `resource_route_guard`
+  (auth + ownership resolution) on user-facing routers, `require_admin` on the
+  operator surface (admin, llm, databases, jobs, performance, prompts). The
+  `auth` router is the documented exception — its public routes (login,
+  signup, config, OAuth) carry no auth dependency and are listed in the
+  explicit `PUBLIC_ROUTES` allowlist in
+  `packages/ui/backend/tests/test_route_auth_coverage.py`; its guarded routes
+  carry route-level dependencies.
+- The chat WebSocket moved to `chat.ws_router` so its handshake keeps WS close
+  codes (4401/4404) while the HTTP routes carry the guard.
+- Structural enforcement: `test_route_auth_coverage.py` fails when any route
+  with a resource-id parameter loses its guard, and when the public allowlist
+  grows stale or gains a destructive method.
 
-These change what actually needs to be built:
+### Owner context and tool-boundary assertions (Phase 6 task 8)
 
-1. **`world_db_bindings` and `active_world` are schema-only, unwired dead
-   code.** Grepped the whole repo: `active_world_get`, `active_world_set`,
-   and `world_full_get` (`packages/data-layer/src/monitor_data/db/postgres.py:1028,1049,1066`)
-   have **zero callers** outside `postgres.py` itself and its own unit test.
-   No router or agent ever reads `world_db_bindings` to route a request to
-   a per-tenant database. Treat "per-tenant physical partitioning" as a
-   future scaling seam, not a phase-1 dependency — don't "migrate away"
-   from the singleton, just never wire it into new code.
-2. **The `worlds` Postgres table itself is never populated at runtime.**
-   `world_upsert` (`postgres.py:954`) is the only method that writes a
-   `worlds` row, and it has **zero callers anywhere** — confirmed in both
-   `packages/ui/backend/.../routers/universes.py` (`create_universe`) and
-   `packages/cli/src/monitor_cli/commands/universe.py`. This is more
-   significant than "add an owner_id column": **the first thing phase 1
-   must do is wire `world_upsert` into both universe-creation paths for the
-   first time.** The backfill script (Phase 7 below) must *create* missing
-   `worlds` rows for every existing Neo4j `Universe`, not just patch
-   `owner_id` on rows that don't yet exist.
-3. `worlds_list()` (`postgres.py:938`) has no owner filter today — needs an
-   `owner_id` parameter.
-4. Chat session persistence bottoms out in
-   `packages/ui/backend/src/monitor_ui/routers/chat_persistence.py` (Mongo
-   + optional Redis cache) — this is the concrete file needing an
-   `owner_id` field, in addition to the in-memory `_SESSIONS`/`_MESSAGES`
-   dicts in `chat.py`.
-5. The Next.js frontend has zero auth scaffolding (no next-auth/clerk/
-   supabase); the proxy at
-   `packages/ui/frontend/src/app/api/[...path]/route.ts` forwards all
-   headers/cookies verbatim — a strong argument for httponly cookie
-   sessions (browser + proxy handle it for free) over bearer tokens the
-   frontend would have to manage.
-6. CLI `monitor play`/`monitor playtest` never touch the FastAPI backend or
-   any auth layer — unaffected by web auth, except it needs to stamp the
-   well-known local-user id as `owner_id` when it creates worlds, so
-   CLI-created and web-created campaigns resolve to the same account.
-7. `AUTHORITY_MATRIX` in
-   `packages/data-layer/src/monitor_data/middleware/auth.py` is unrelated —
-   it governs which internal agent may call which MCP write tool, not
-   end-user identity. No changes needed there.
+Ownership is no longer enforced at the HTTP layer only:
 
-## Target data model
+- The acting owner travels in a `contextvars.ContextVar`
+  (`monitor_data.tenancy`), bound by the UI backend for the duration of
+  every authenticated HTTP request and every WebSocket turn
+  (`monitor_ui.auth.resolve_principal`), and explicitly unbound in
+  `MONITOR_AUTH_DISABLED` local mode. It survives `asyncio.to_thread` /
+  `anyio.to_thread` and the LangGraph nodes the loops run (nodes execute
+  under `copy_context()`); where the context cannot cross (background
+  `run_coroutine_threadsafe` loops), callers capture the owner first and
+  pass it explicitly. `SceneLoop`, `StoryLoop` and `ConversationLoop`
+  additionally take `owner_id` from the session doc (stored on the loop and
+  on `SceneState` / `StoryState` / `ConversationState`) and bind it around
+  every turn.
+- The most-used write tools assert at the tool boundary that the target
+  universe (or the resource's universe) belongs to that owner in the
+  Postgres registry, and refuse the write with `OwnerViolationError` when it
+  does not — a missed HTTP guard fails closed. Covered tools: story
+  (`mongodb_create_story_outline`, `mongodb_update_story_outline`,
+  `mongodb_append_story_ledger_entry`), scene/turn (`mongodb_create_scene`,
+  `mongodb_update_scene`, `mongodb_append_turn`,
+  `mongodb_update_turn_resolution`), character/entity
+  (`mongodb_create_character_sheet`, `mongodb_update_character_sheet`),
+  memory (`mongodb_create_memory`, `mongodb_update_memory`,
+  `mongodb_delete_memory`), NPC profile (`mongodb_create_npc_profile`,
+  `mongodb_update_npc_profile`), and proposed change
+  (`mongodb_create_proposed_change`, `mongodb_update_proposed_change`,
+  `mongodb_defer_proposed_change`, `mongodb_edit_proposed_change`,
+  `mongodb_flag_proposal_review`) — plus the UX-1 gap families: lorebook
+  (create/bulk/update/delete/scan-config), knowledge packs
+  (create/update/delete/apply/publish/owner-stamp), play sessions
+  (create/update/add-scene), combat (encounter CRUD, participants, log,
+  outcome, and the session tracker), game systems (owner-stamped create;
+  update/delete of owner-stamped docs; rule overrides by story/scene
+  scope) — plus the FU-guards families: visual identities, conversation
+  sessions/turns, session-recorder entries, resolutions, GM notes,
+  parties (Neo4j nodes + Mongo inventory/splits), and tone libraries.
+  See §4 for the precise remaining breadth.
+- No owner in context (local mode, scripts, ingestion workers, tests) means
+  no assertion — existing behavior there is unchanged. The HTTP layer maps
+  `OwnerViolationError` to the same generic 404 the guards return (plan D4).
 
-### New Postgres tables (`packages/data-layer/src/monitor_data/db/postgres.py`)
+### Cross-tenant suite (Phase 6)
 
-```sql
-CREATE TABLE IF NOT EXISTS users (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    email           TEXT UNIQUE NOT NULL,
-    username        TEXT UNIQUE NOT NULL,
-    password_hash   TEXT NOT NULL,
-    display_name    TEXT NOT NULL DEFAULT '',
-    is_admin        BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
-);
+`packages/ui/backend/tests/test_cross_tenant.py`: two users A and B; per-kind
+cases (universe, story, scene, chat session, play session, character, persona,
+pack, ingest job, note, image, template, provider, API token, conversation)
+assert B's read/list/update/delete of A's resource answers 404/403 and A's data
+is unchanged. A sweep generated from the route table calls B on **every** route
+carrying a resource-id parameter — new routes are covered automatically; the
+only exclusions live in `SWEEP_EXEMPT` with a stated reason.
 
-CREATE TABLE IF NOT EXISTS sessions (        -- server-side auth sessions
-    id              TEXT PRIMARY KEY,        -- opaque, cryptographically random
-    user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    expires_at      TIMESTAMPTZ NOT NULL,
-    last_seen_at    TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
+### Per-user Conversatory (Phase 6)
 
--- Stub only, unused in phase 1 — keeps the door open for phase-2 sharing.
-CREATE TABLE IF NOT EXISTS world_collaborators (
-    world_id        TEXT NOT NULL REFERENCES worlds(id) ON DELETE CASCADE,
-    user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    role            TEXT NOT NULL DEFAULT 'viewer',
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (world_id, user_id)
-);
-```
+- One hidden host universe per user, found through the ownership registry
+  (`worlds.kind = 'conversatory'`) — never by name, never cached in a process
+  global. `ensure_conversatory_universe(owner_id)`
+  (`routers/character_conversation.py`) creates and registers it under the
+  owner via CanonKeeper + `world_upsert`.
+- `scripts/migrate_conversatory_per_user.py` re-homes incarnations from the
+  legacy shared universe (idempotent, dry-run default).
 
-### Modified existing tables (idempotent, following the existing
-`ADD COLUMN IF NOT EXISTS` migration-block convention at the bottom of
-`postgres.py`)
+### Search, graph, and OpenAI-compatible reads
 
-```sql
-ALTER TABLE worlds
-    ADD COLUMN IF NOT EXISTS owner_id UUID REFERENCES users(id);
--- nullable at first; backfill (Phase 7) sets it for all pre-existing rows
--- (creating rows via world_upsert where none exist yet — see Correction #2),
--- then a follow-up migration can make it NOT NULL.
-```
+- `/api/search` is always owner-scoped: pinned to an owned universe or
+  restricted to the caller's owned-universe allowlist via a server-added Qdrant
+  predicate.
+- `/api/graph` scopes its Neo4j reads with the caller's owned universe/
+  multiverse ID lists.
+- `/api/v1/chat/completions` requires a caller-owned character and, on resume,
+  a caller-owned conversation.
 
-`active_world` table: leave in place, untouched, unreferenced by any new
-code (Correction #1). Schedule its removal as later cleanup once confirmed
-fully dead.
+### Usage and quota
 
-### `EntityTemplate` changes for the public gallery (Decision D2)
+- Spending is counted **per model call**, not per HTTP request: after every
+  model call the LLM runtime (and every other direct model-call site) adds
+  the prompt/completion tokens plus one call to the owner's daily usage
+  (`PostgresClient.usage_record`) via `monitor_data.usage`. A failed usage
+  write is logged and recorded (roleplay error), never raised into the turn.
+  Covered call sites: `monitor_agents.dspy_runtime` (one decorator on
+  `CachedDSPyLM.__call__`), `monitor_agents.llm_registry.LLMClient`
+  (`create` / `complete_text` / `stream_text`), `players/instructable_player`,
+  retrieval `pair_llm` / `embedder` / `embedding_health`, and the image
+  providers (one call per image, no tokens).
+- Enforcement is shared: `monitor_data.usage.enforce_usage_quota` raises the
+  typed `QuotaExceededError` at the cap, both **before every model call**
+  (in-turn enforcement: the next model call of an over-budget owner fails)
+  and from `monitor_ui.auth.usage_quota_guard`, the pre-request face of the
+  same check mounted on the model-spending routes (chat turns, image
+  generation, LLM-backed entity routes, and `/v1/chat/completions`).
+  Caps come from `MONITOR_DAILY_TOKEN_CAP` / `MONITOR_DAILY_CALL_CAP`
+  (unset = no cap); a per-user override (`user_usage_limits`, admin-managed,
+  `exempt` flag) wins over the env defaults. Admins and the local account
+  are never capped. Admin view/change: `GET /api/admin/usage`, `GET/PUT
+  /api/admin/usage/{user_id}[/limits]`.
+- Error surfaces: the typed refusal maps to a readable `429` on HTTP (an
+  app-level handler in `monitor_ui.main`) and to a readable `error` event on
+  the chat WebSocket (`error_class: "quota_exceeded"`). The scene
+  orchestrator maps an in-turn refusal onto the existing
+  `llm_provider_error` event path, and the Narrator re-raises the typed
+  error instead of degrading to draft text.
+- WebSocket chat turns are charged through the same per-model-call
+  accounting (each turn's model calls record usage; there is no separate
+  per-turn fee), so WS spend can no longer bypass the cap.
 
-`packages/data-layer/src/monitor_data/schemas/entity_templates.py`:
-- `universe_id: UUID` → `universe_id: UUID | None` on create/response/filter
-  (a template can now exist as a personal/library card not yet attached to
-  any world).
-- Add `owner_id: UUID` (required) and
-  `visibility: Literal["private", "public"] = "private"`.
-- `EntityTemplateFilter` gains `visibility` and `owner_id` filters so the
-  gallery query (`visibility="public"`) and "my templates" query
-  (`owner_id=current_user.id`) are both simple filtered lists.
+### Provider keys
 
-### Pydantic schemas (new file, layer 1)
+- `llm_providers.api_key` is Fernet-encrypted at rest when
+  `MONITOR_PROVIDER_KEY_ENCRYPTION_KEY` holds a url-safe base64 32-byte key;
+  when unset, keys stay plaintext and exactly one warning is logged at startup
+  (`provider_api_keys_unencrypted`).
+- Reads tolerate legacy plaintext rows;
+  `scripts/migrate_encrypt_provider_keys.py` encrypts existing rows
+  (idempotent, dry-run default, never prints keys).
+- The API never returns a key after creation — responses show the last 4
+  characters only.
 
-`packages/data-layer/src/monitor_data/schemas/users.py` — `UserCreate`,
-`UserResponse` (never exposes `password_hash`), `SessionResponse`. Follow
-the existing module-docstring/LAYER/IMPORTS-FROM header convention seen in
-`schemas/universe.py`.
+### Process caches
 
-## Phased build order
+- `_SESSIONS`, `_MESSAGES`, `_SCENE_LOOPS`, `_CONVERSATION_LOOPS` and the
+  light-RP `_LOOPS` cache are reached only after an ownership check
+  (`require_chat_session_owner`, `require_conversation_owner`) at the router;
+  the cross-tenant suite seeds these caches so a missing check is a visible
+  leak rather than an accidental 404.
+- The Conversatory universe is no longer cached in a process global.
 
-### Phase 0 — User/session foundation (data-layer, no behavior change yet)
-- `postgres.py`: add `users`, `sessions`, `world_collaborators` DDL;
-  `owner_id` column on `worlds`; `PostgresClient` methods: `user_create`,
-  `user_get_by_id`, `user_get_by_email`, `user_get_by_username`,
-  `session_create`, `session_get`, `session_delete`, `session_touch`;
-  extend `worlds_list(owner_id: str | None = None)`.
-- `schemas/users.py` (new).
-- `tests/test_db/test_postgres.py` — unit tests for every new method.
-- New use case `SYS-13` — "Account creation & session lifecycle."
+## 2. Design decisions (kept for the in-code "plan D3/D4/D5" references)
 
-### Phase 1 — Auth dependency + password hashing (UI backend)
-- `packages/ui/backend/pyproject.toml` — add `passlib[argon2]` (nothing
-  password-related exists yet).
-- `packages/ui/backend/src/monitor_ui/auth.py` (new) — `hash_password`,
-  `verify_password`, `create_session_for_user`, FastAPI dependency
-  `get_current_user(request) -> UserResponse` (reads session cookie, looks
-  up `sessions` row, checks `expires_at`, loads `users` row, 401 if
-  absent/expired) and `get_optional_user`. Respect `MONITOR_AUTH_DISABLED`
-  (Decision D5): when set, auto-resolve to the well-known local user and
-  log a loud startup warning.
-- `packages/ui/backend/src/monitor_ui/routers/auth.py` (new) —
-  `POST /api/auth/signup`, `POST /api/auth/login`, `POST /api/auth/logout`,
-  `GET /api/auth/me`. Sets/clears an httponly, `SameSite=Lax` session
-  cookie.
-- `main.py` — register the auth router; verify `cors_origins_list` isn't
-  `["*"]` in `config.py` (cookies require an explicit origin).
-- `data-layer/config.py` / `env.example` — add `AUTH_SESSION_TTL_SECONDS`,
-  `MONITOR_AUTH_DISABLED`.
-- Use case `SYS-14` — "Signup / login / logout."
+- **D1 — Self-serve email/password signup, server sessions, and API tokens.**
+- **D2 — Strict private tenancy plus a standalone character gallery.**
+- **D3 — Logical isolation, with canonical ownership in Postgres.**
+  `multiverses.owner_id` / `worlds.owner_id`; descendants inherit through the
+  validated `universe_id` chain.
+- **D4 — Deny by default and hide private existence.** A foreign or missing
+  private ID returns the same generic 404 as a nonexistent ID.
+- **D5 — Explicit local identity for solo development.** `MONITOR_AUTH_DISABLED`
+  resolves to one fixed local admin; legacy data backfills to it.
+- **D6 — No speculative multiplayer schema.**
 
-### Phase 2 — Wire world registration + owner_id enforcement
-- **First**, wire `world_upsert` into `create_universe`
-  (`packages/ui/backend/src/monitor_ui/routers/universes.py`) and into the
-  CLI's universe creation (`packages/cli/src/monitor_cli/commands/universe.py`)
-  — today neither path writes a `worlds` row at all (Correction #2). Stamp
-  `owner_id = current_user.id` on creation.
-- `universes.py` — every handler gains
-  `current_user: UserResponse = Depends(get_current_user)`; `list_universes`
-  filters via `worlds_list(owner_id=current_user.id)`; mutating/get
-  endpoints check `worlds.owner_id == current_user.id`, else `404` (not
-  `403`, to avoid leaking existence of other users' worlds).
-- New shared helper `packages/ui/backend/src/monitor_ui/ownership.py` —
-  `assert_owns_universe`, `assert_owns_story`, `assert_owns_session`, etc.,
-  walking `story.universe_id`/`play_session.universe_id` →
-  `worlds.owner_id` (Decision D4). Apply via `Depends` across `stories.py`,
-  `play_sessions.py`, and the ~25 remaining routers that take a
-  `universe_id`/`story_id`/`session_id` (`entities.py`, `graph.py`,
-  `search.py`, `gm_tools.py`, `gm_notes.py`, `lorebook.py`,
-  `canon_review.py`, `parties.py`, `change_log.py`, `architect.py`,
-  `forge.py`, `image_gen.py`, `ingest.py`, `random_tables.py`, `tone.py`,
-  `prompt_collections.py`). This is the bulk of the mechanical work — land
-  it as several smaller PRs, one logical group of routers at a time.
-- New use case `SYS-15` — "Cross-tenant access is rejected."
+## 3. What is enforced where
 
-### Phase 2b — Public template/character-card gallery (Decision D2)
-- `templates.py` router — `create_template`/`update_template` stamp
-  `owner_id = current_user.id`; add `POST /api/templates/{id}/publish` and
-  `/unpublish` (owner-only, flips `visibility`); add
-  `GET /api/templates/public` (no ownership filter, `visibility="public"`
-  only); add `POST /api/templates/{id}/import` — clones a public template
-  into the current user's own library (new `owner_id`, `universe_id=None`
-  unless a target universe they own is specified, fresh template id).
-- `list_templates`/`get_template` for non-public templates gain the same
-  ownership check as universes.
-- New use case `SYS-17` — "Public template gallery & personal import."
+| Layer | Mechanism | Files |
+|-------|-----------|-------|
+| HTTP routes | `resource_route_guard` + `_SCOPE_RESOLVERS` (router-level) | `monitor_ui/ownership.py`, every router |
+| HTTP routes | explicit owner checks before handlers (defense in depth) | each router |
+| WebSocket | `get_current_ws_principal` + `require_chat_session_owner` | `routers/chat.py` |
+| Agent/data layers | acting-owner context + per-loop `owner_id` | `monitor_data/tenancy.py`, `loops/*` |
+| Tool boundary | `assert_*_write` on the most-used write tools (fail closed) | `monitor_data/tenancy.py`, `tools/mongodb_tools/*` |
+| Search/graph | owned-ID predicates inside the storage queries | `routers/search.py`, `routers/graph.py` |
+| Quota | per-model-call recording + pre-call `QuotaExceededError` | `monitor_data/usage.py`, `monitor_agents/dspy_runtime.py`, direct model-call sites |
+| Quota | pre-request `usage_quota_guard` on model-spending routes | `monitor_ui/auth.py`, `routers/openai_compat.py` (router line) |
+| Error mapping | `QuotaExceededError` → 429 / WS `error` event; `OwnerViolationError` → 404 | `monitor_ui/main.py`, `routers/chat.py`, `loops/scene_orchestrator.py` |
+| Registry | Postgres `owner_id` columns + `worlds.kind` | `monitor_data/db/postgres.py` |
+| Secrets | Fernet encryption in the provider read/write path | `monitor_data/db/postgres.py` |
+| Tests | route-coverage, cross-tenant sweep, tool guards, loop propagation, usage accounting | `packages/ui/backend/tests/`, `packages/data-layer/tests/`, `packages/agents/tests/` |
 
-### Phase 3 — Retire the `active_world` singleton pattern
-- It's already unwired (Correction #1) — this phase is about not
-  reintroducing it. Add a note to `AGENTS.md` "Common Mistakes": never
-  resolve "the current world" from a process-global; always resolve
-  `universe_id` explicitly per request, scoped to `current_user`.
-- Verify frontend world/forge pages already pass an explicit `universe_id`
-  through routing rather than assuming one implicit active world (check
-  `packages/ui/frontend/src/app/forge/worlds/` and
-  `packages/ui/frontend/src/components/forge/worlds/`) — likely already
-  true since nothing calls `active_world_get` today.
+## 4. What remains
 
-### Phase 4 — Chat session ownership
-- `chat_persistence.py` — stamp `owner_id` on session documents at
-  creation time; `db_load_sessions` accepts and applies an `owner_id`
-  filter to both the Mongo query and the Redis-cached
-  `chat_sessions:index` list.
-- `chat.py` — every `session_id`-bearing endpoint gains
-  `Depends(get_current_user)` + an ownership check against the loaded
-  session's `owner_id` before touching `_SESSIONS`/`_MESSAGES` or Mongo.
-- `chat_ws.py` — WebSocket handshake must authenticate before subscribing:
-  read the session cookie via `websocket.cookies`, resolve the user the
-  same way `get_current_user` does, `websocket.close(code=4401)` if
-  unauthorized or not the session owner, before adding to
-  `_WS_SUBSCRIBERS`. No locking/turn-taking work here — that's explicitly
-  phase-2 multiplayer, out of scope.
-- New use case `SYS-16` — "Chat sessions are private to their owner."
+### Defense in depth beyond the covered write tools (Phase 6 task 8 — breadth closed by UX-1 + FU-guards)
 
-### Phase 5 — `user_preferences` gains `user_id`
-- PK shape change (`key` → `(user_id, key)`) — write as its own versioned
-  migration block: add `user_id` nullable, backfill existing global rows
-  to the well-known local-user id, then add the composite constraint.
-  `preferences_get(user_id, key)`/`preferences_set(user_id, key, value)`
-  replace the global-keyed versions.
-- Grep and update whichever router currently reads/writes
-  `user_preferences` to pass `current_user.id`.
-- Amend existing `SYS-6` ("User Preferences") acceptance criteria to
-  require per-user scoping (same feature gaining a dimension, not a new
-  use case).
+The interface sketched for the follow-up phase is implemented: write tools
+assert the acting owner against the Postgres registry (via
+`monitor_data.tenancy`, `expected_owner_id` supported for explicit
+forwarding), and the loops pass the session owner (constructor `owner_id`,
+stored on state). UX-1 closed the first gaps and the FU-guards pass closed
+the last families this section had listed as HTTP-only:
 
-### Phase 6 — Frontend auth UI
-- `packages/ui/frontend/src/app/login/page.tsx` and `.../signup/page.tsx`
-  (new) — username/email/password forms posting to `/api/auth/login` /
-  `/api/auth/signup` (proxied automatically; cookie set by the browser).
-- Auth-state guard (e.g. `packages/ui/frontend/src/hooks/useCurrentUser.ts`
-  using the existing `@tanstack/react-query` dependency) — redirect to
-  `/login` on 401 from `GET /api/auth/me`; show current user + logout.
-- Update world-listing pages (`forge/worlds/...`) to "my worlds" framing
-  now that the list is user-scoped; add a public template gallery
-  page/tab that calls `GET /api/templates/public` with an "import"
-  button.
+- **Closed by UX-1:** lorebook (create/bulk/update/delete/scan-config),
+  knowledge packs (create/update/delete/apply/publish/owner-stamp; apply
+  also asserts the target universe), play sessions (create/update/
+  add-scene), combat (encounter CRUD, participants, log, outcome, and the
+  session tracker via the request's `universe_id`), game systems, and
+  rule overrides (story/scene scope). Tests:
+  `packages/data-layer/tests/test_tenancy_write_guards_families.py`.
+- **Closed by FU-guards (2026-11-25):** visual identities (upsert and the
+  CanonKeeper status transition, anchored universe → entity → character
+  card), conversation sessions and turns (create/append/update against the
+  transcript's `universe_id`), session-recorder entries (entry → chat
+  session → `owner_id`, mirroring `require_session_log_entry_owner`;
+  ownerless legacy sessions fail closed), resolutions (create by scene,
+  update/delete by the stored scene), GM notes (direct universe), parties
+  (Neo4j party tools resolve party → story → universe; the Mongo
+  inventory/split tools assert the party, character inventories the
+  entity), and tone libraries (universe-bound rows; a re-home target is
+  asserted too). Tests:
+  `packages/data-layer/tests/test_tenancy_write_guards_remaining.py`.
+- **Closed by the FU-guards final batch (2026-11-25):** character templates
+  (direct `owner_id` match on create/update/delete), GM prep bundles, world
+  profiles, prompt collections and random tables (universe-bound rows —
+  global/builtin rows stay shared like tone libraries), scene rewind,
+  world-snapshot restore, commit webhooks (universe scope plus the
+  `multiverses` registry root, mirroring `require_multiverse_owner`),
+  working state (by entity), world clock and deadlines (by universe),
+  universe fork (both source and destination), and the Neo4j state-tag,
+  archetype-link, character-relationship, entity-ability, tick/create/update
+  agenda tools (entity or universe chain; an agenda that resolves to no
+  universe fails closed). Tests:
+  `packages/data-layer/tests/test_tenancy_write_guards_final_batch.py`.
+- **Documented exceptions (deliberate):** game systems with `is_builtin`
+  or no `owner_id` (ingestion-created / pre-tenancy legacy) stay shared —
+  HTTP system writes are admin-gated on one router and owner-stamped
+  creates are protected on the rest; an ownerless system remains editable
+  by anyone who can reach it until someone stamps it. Knowledge-pack
+  creates with no `owner_id` are also allowed (agent/ingestion paths
+  create ownerless and the router stamps afterwards); every owner-stamped
+  pack is fully guarded. Tone libraries with no `universe_id` (global /
+  builtin rows) stay shared the same way — HTTP gates global writes on
+  admins (`require_tone_library_owner(..., write=True)`), which the tool
+  boundary cannot see.
+- **Still HTTP-only (`resource_route_guard` + explicit owner checks; adopt
+  `assert_*_write` incrementally):**
+  - Neo4j content tools that got no owner chain in these passes: entity
+    create/update/delete, fact/axiom/event CRUD, story and plot-thread CRUD,
+    universe/multiverse/source CRUD, relationship edge CRUD (create/update/
+    delete — only the state-tag transition is guarded), book-tree delete,
+    and the shared mechanics reference nodes (`AbilitySystem`, `Track`,
+    `ResolutionMechanic` — system-scoped, they carry no universe field).
+  - Deferred Mongo writers: entity templates (universe-bound; HTTP
+    `require_template_owner` guards them today), image settings, change-log
+    appends, player shares, and the append-only roleplay-error / canon-
+    override audit records.
+  - Qdrant vector upserts/deletes (`qdrant_tools.py`): the tools take raw
+    collection names (per-universe prefixes are applied by callers), so the
+    boundary has no target to assert — HTTP-guarded only.
+  - Deliberately shared global registries: tone profiles and tag definitions
+    (admin-only over HTTP, written by CanonKeeper during pack apply) — the
+    same decision as global/builtin tone-library rows.
+  - Not data-layer tools: standalone character-card writes live in the UI
+    routers (`character_storage.py`, owner-predicated there; the data-layer
+    `characters.py` module is read-only), and ingestion jobs are covered by
+    the strict creator match (owner stamp + router check) rather than
+    `assert_*_write`.
+- Standalone character-card writes live in the UI routers
+  (`character_storage.py`) and are owner-predicated there; no data-layer
+  write tool exists to guard yet.
+- `BaseAgent.call_tool` now surfaces a tenancy refusal **typed**:
+  `monitor_data.server.call_tool` re-raises `OwnerViolationError` (it is
+  logged as a failed call first) while every other tool error keeps the
+  pre-existing `"Error executing tool: ..."` string, so no other tool
+  error changed shape. Agent code that ignores returned text still gets
+  the write refused at the boundary — and callers that catch
+  `PermissionError` (its base class) now see the refusal as an exception.
+  Tests: `packages/data-layer/tests/test_server/test_owner_violation_propagation.py`,
+  `packages/agents/tests/test_call_tool_owner_violation.py`. Loops that
+  call tools directly (SceneLoop, StoryLoop) get the typed
+  `OwnerViolationError` propagating the same way.
 
-### Phase 7 — CLI / local-dev interop + backfill
-- CLI universe creation stamps `owner_id` via the well-known local user
-  (created if absent).
-- One-off idempotent script `scripts/backfill_world_owners.py`: creates
-  the well-known local user if absent; for every Neo4j `Universe` that has
-  no corresponding `worlds` row, calls `world_upsert` to create one
-  (Correction #2 — this is new, not just an `owner_id` patch); sets
-  `owner_id` to the local user for every `worlds` row where it's still
-  `NULL`. Run once during rollout; document in the PR description and
-  `docs/5_infrastructure/`.
+### Known gaps and limits
 
-## Migration / backward-compatibility sequencing
+- **Mid-stream quota errors.** An in-turn `QuotaExceededError` maps to 429
+  on HTTP and to a readable error event on the chat WebSocket; inside an
+  already-open SSE stream (OpenAI-compat/light-RP streaming) the error
+  surfaces as an aborted stream rather than a 429 status.
+- **Blanket handler catches — CLOSED (UX-1).** `routers/image_gen.py`,
+  `gm_tools.py`, `entities.py`, `light_rp.py` and `openai_compat.py` now
+  re-raise `QuotaExceededError` / `OwnerViolationError` before their
+  5xx wrappers, so the app-level handlers map them to 429 / the generic
+  404 (tests: `test_typed_error_http_mapping.py`, the portrait cases in
+  `test_image_gen.py`). The only remaining catches that swallow typed
+  errors are log-and-continue enrichment paths that never produced a
+  client error in the first place.
+- **Providers are admin-owned and shared** (decision): non-admins get 403 on
+  all `/api/llm` routes; admins manage keys for everyone. UX-4 hardened
+  this: with `MONITOR_AUTH_DISABLED=false`, saving any provider API key
+  while `MONITOR_PROVIDER_KEY_ENCRYPTION_KEY` is unset is refused with a
+  503 naming the variable (local mode keeps plaintext plus the one-time
+  startup warning); responses show last-4 only and error strings are
+  redacted (`test_llm_provider_key_hardening.py`).
+- **Ingestion jobs — strict creator match (UX-1).** Every job read/write
+  path now uses `job.owner_id == caller` (the shared resolver
+  `require_ingestion_job_owner` matches `ingest._check_job_owner`; the old
+  creator-**or**-universe fallback is gone because universe ownership is
+  not proof of creation). Jobs are stamped at creation: the tool takes the
+  acting-owner context, the router stamps the authenticated principal on
+  upload/rescan/resume, and decomposition jobs inherit the source job's
+  owner. Ownerless legacy jobs fail closed everywhere (they were already
+  invisible to the owner-scoped list filters); backfill with
+  `mongodb_set_ingestion_job_owner`.
+- **Public share links (UX-1 audit).** Token is `secrets.token_urlsafe(32)`
+  (256 bits); `ShareAgent.resolve_share` rejects unknown/revoked/expired
+  identically; only published artifacts surface; the public detail routes
+  return the player-safe `PlayerArtifact` shape (no `owner_id`,
+  `universe_id`, `source_fact_ids`, `session_id`, `published`).
+- **Marketplace listings (MP-10/MP-11) are the one cross-tenant read.**
+  A listing is a sanitized frozen copy, readable by every signed-in user when
+  published (`require_listing_visible`, the `listing_id` resolver); importing
+  copies it into a new object owned by the importer. The owner-only
+  resolvers for worlds, characters, templates and packs were not loosened. See
+  `MARKETPLACE_PLAN.md`.
+- **Not done (out of scope):** organizations and shared worlds, billing,
+  multiplayer in one scene, row-level security in the databases.
 
-1. All new tables/columns use `IF NOT EXISTS` — safe against a live dev DB.
-2. Sequence explicitly to avoid a lockout window: **land Phase 0/1 (schema
-   + auth, inert) → run the Phase 7 backfill script → land Phase 2
-   (enforcement)**. Never let ownership checks run against `worlds` rows
-   that don't exist yet or have `NULL owner_id`.
-3. `MONITOR_AUTH_DISABLED=1` lets an existing solo self-hosted instance
-   keep working with zero UI change immediately after upgrade. Default
-   off; document prominently in `env.example`.
-4. CLI solo-play is untouched by auth itself — its only change is
-   stamping `owner_id` on creation, invisible to existing usage.
-5. `active_world` table stays in place, unreferenced, rather than being
-   dropped — avoids a destructive migration for a table that's already
-   dead code; schedule removal as later cleanup once confirmed safe.
+## 5. Configuration reference
 
-## Testing plan (per `AGENTS.md` / `docs/USE_CASES.md` conventions)
+| Env var | Default | Meaning |
+|---------|---------|---------|
+| `MONITOR_AUTH_DISABLED` | `false` | local admin mode (never on a reachable host) |
+| `MONITOR_SIGNUP_MODE` | `invite` | `invite` (valid single-use invite token required for `/api/auth/signup` and Google first-login) \| `open` \| `closed` (always refuses new accounts) |
+| `MONITOR_SMTP_HOST` | unset | SMTP host for emailed password resets; unset = `/api/auth/config` reports `email_reset=false` and forgot-password answers 202 without sending |
+| `MONITOR_SMTP_PORT` | `587` | SMTP port |
+| `MONITOR_SMTP_USER` / `MONITOR_SMTP_PASSWORD` | unset | SMTP credentials (authenticated only when the user is set) |
+| `MONITOR_SMTP_FROM` | unset | From address for reset emails; falls back to the SMTP user, then `monitor@localhost` |
+| `MONITOR_SMTP_STARTTLS` | `true` | upgrade the SMTP connection with STARTTLS |
+| `MONITOR_PUBLIC_URL` | `http://localhost:3000` | absolute origin used to build `/reset-password?token=…` links in emails |
+| `MONITOR_PROVIDER_KEY_ENCRYPTION_KEY` | unset | Fernet key for `llm_providers.api_key`; unset = plaintext + one startup warning |
+| `MONITOR_DAILY_TOKEN_CAP` | unset | daily token cap per user (UTC day); unset = no cap |
+| `MONITOR_DAILY_CALL_CAP` | unset | daily model-call cap per user (UTC day); unset = no cap |
 
-- New use cases go under the System epic
-  (`docs/use-cases/epic-11-system-SYS/` — account/auth/session concerns,
-  not the IDENTITY epic which covers in-fiction personas): `SYS-13`
-  (account/session lifecycle), `SYS-14` (signup/login/logout), `SYS-15`
-  (cross-tenant rejection), `SYS-16` (chat session privacy), `SYS-17`
-  (public template gallery). Each needs both a `SYS-N-specification.md`
-  and `SYS-N.yml` following the exact shape of `SYS-6`/`SYS-7`/`SYS-8`.
-  Confirm the next free ID number at implementation time.
-- `SYS-6` (User Preferences) acceptance criteria amended for per-user
-  scoping, not superseded by a new ID.
-- Unit tests per new use case under `tests/unit/SYS-13/` etc., mirroring
-  existing docstring/naming conventions (e.g. `tests/unit/P-18/`). Cover:
-  password hashing round-trip, session create/expire/delete,
-  `get_current_user` 401 paths, ownership-helper allow/deny paths,
-  template visibility/import logic.
-- Integration/e2e (`RUN_INTEGRATION=1`/`RUN_E2E=1`): the critical
-  regression test creates two real users against Postgres, has each
-  create a world, and asserts `GET /api/universes` for user A never
-  returns user B's world id. A second e2e test publishes a template as
-  user A and confirms user B can see it in `GET /api/templates/public`
-  and successfully import a private copy, but cannot see user A's
-  *private* templates.
-- `scripts/require_tests_for_code_changes.py` already enforces tests
-  alongside `packages/*/src` changes — no script changes needed, just
-  make sure every PR includes its test files.
-- Every commit/PR references a use-case ID per existing CI convention.
+Signup invites and password resets (UX-2/UX-3) store only SHA-256 hashes of
+their tokens (`invites`, `password_resets` — migration 4 in
+`monitor_data.db.postgres`); raw tokens are shown exactly once (admin create
+responses, the forgot-password email). Reset tokens live ≤1h, are single-use,
+and consuming one revokes ALL of that user's sessions without un-banning them.
 
-## Critical files for implementation
+Per-user overrides (win over env): `user_usage_limits.daily_token_cap`,
+`.daily_call_cap`, `.exempt` — admin-managed via `/api/admin/usage/{id}/limits`.
 
-- `packages/data-layer/src/monitor_data/db/postgres.py`
-- `packages/data-layer/src/monitor_data/schemas/users.py` (new)
-- `packages/data-layer/src/monitor_data/schemas/entity_templates.py`
-- `packages/ui/backend/src/monitor_ui/auth.py` (new)
-- `packages/ui/backend/src/monitor_ui/ownership.py` (new)
-- `packages/ui/backend/src/monitor_ui/routers/universes.py`
-- `packages/ui/backend/src/monitor_ui/routers/templates.py`
-- `packages/ui/backend/src/monitor_ui/routers/chat_persistence.py`
-- `packages/ui/backend/src/monitor_ui/routers/chat.py`
-- `packages/ui/backend/src/monitor_ui/routers/chat_ws.py`
-- `packages/cli/src/monitor_cli/commands/universe.py`
-- `scripts/backfill_world_owners.py` (new)
+## 6. Migration runbook
 
-## Verification
+1. `uv run python scripts/migrate_encrypt_provider_keys.py --apply` — encrypt
+   existing provider keys (requires `MONITOR_PROVIDER_KEY_ENCRYPTION_KEY`).
+2. `uv run python scripts/migrate_conversatory_per_user.py --apply` — move
+   standalone-character incarnations into per-user Conversatory universes.
+3. `uv run python scripts/create_admin.py --email op@example.com --username operator`
+   — first-admin bootstrap: signup is invite-only by default and never grants
+   admin, so a fresh deployment has no operator until this runs. Reads the
+   password from `--password` or an interactive prompt (never printed);
+   idempotent (re-running against an admin is a no-op), and
+   `--promote-existing` grants admin to an account that already exists.
+   Uses the same validation and Argon2id hashing as `/api/auth/signup`.
 
-- Run `packages/data-layer` unit tests
-  (`pytest packages/data-layer/tests/test_db/test_postgres.py`) after
-  Phase 0 against a real Postgres test instance (per repo convention, not
-  mocked — see `docs/testing/REPLAYS.md` and existing `test_postgres.py`
-  fixtures).
-- After Phase 2, run the new two-user integration test end-to-end against
-  real Mongo/Neo4j/Postgres — spin up two accounts via `/api/auth/signup`,
-  create a world under each, confirm `GET /api/universes` isolation
-  holds.
-- After Phase 6, manually exercise the full flow in a browser: signup →
-  create a world → confirm it doesn't appear for a second signed-up
-  account → publish a template → confirm the second account can see and
-  import it from the public gallery.
-- Run `scripts/check_layer_dependencies.py` before committing, per
-  AGENTS.md.
-
-## Phase 2 (multiplayer) — not built here, but the seam this plan preserves
-
-Findings from the same research pass, kept here so the eventual multiplayer
-design starts from verified facts instead of re-deriving them:
-
-- Transport is already multi-connection-ready: FastAPI + WebSockets with
-  Redis pub/sub fanout (`chat_ws.py`) already let multiple connections
-  subscribe to one session (`_WS_SUBSCRIBERS`, `publish_redis_event`/
-  `_listen_for_events`). This plan's Phase 4 only adds an auth gate in
-  front of it — fanout mechanics are untouched.
-- What would need to change structurally for multiplayer:
-  1. A `speaker_id`/`player_id` field on the turn/action contract
-     (`GMAgent.decide()`, `SceneState`, the DSPy `_GMReActSignature`) — none
-     of these currently distinguish whose input is whose.
-  2. Real locking or an action queue around `SceneLoop.run()` / the
-     in-memory `_SESSIONS`/`_MESSAGES` dicts, so concurrent submissions
-     from different humans in one session don't race (today there is zero
-     locking).
-  3. `CombatLoop` already models multiple simultaneous PCs via
-     `CombatantState.is_pc`/`initiative_order` — a useful precedent to
-     extend, but it still resolves one submitted string per call against
-     `current_combatant_id`, with no mapping from *which connected human*
-     controls that combatant.
-  4. Context assembly's per-character filtering (`entity_id` in
-     `context_assembly/agent.py`) would need to become multi-actor aware
-     so no single player's memories dominate retrieval.
-- The `world_collaborators` stub table (added in this plan, Phase 0) and
-  the `sessions` (auth) table are both designed to be naturally compatible
-  with a future `play_session_participants` roster concept — no naming/
-  shape collision anticipated.
+Both migration scripts (1–2) are idempotent and dry-run by default. After
+(2), the legacy shared "Conversatory" universe is unreferenced and can be
+removed by the operator.

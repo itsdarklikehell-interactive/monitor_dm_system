@@ -17,7 +17,6 @@ from monitor_data.config import settings
 from monitor_data.db.gliner import (
     Entity,
     extract_entities,
-    extract_entities_batch,
     get_gliner_client,
 )
 from monitor_data.tools._shared import call_sync as _call_sync
@@ -30,8 +29,59 @@ log = structlog.get_logger()
 # =============================================================================
 
 
+_MAX_LABELS = 64
+_MAX_LABEL_LEN = 64
+
+
+def _bounded_labels(labels: list[str] | None) -> list[str]:
+    """Server-side label allowlist bounds: cap count and per-label length."""
+    labels = labels or _parse_entity_types()
+    if len(labels) > _MAX_LABELS:
+        raise ValueError(f"too many labels: {len(labels)} (max {_MAX_LABELS})")
+    cleaned = [lbl.strip()[:_MAX_LABEL_LEN] for lbl in labels if lbl.strip()]
+    return cleaned[:_MAX_LABELS]
+
+
+def _bounded_threshold(threshold: float) -> float:
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError(f"threshold must be within [0, 1], got {threshold}")
+    return threshold
+
+
+def _max_text_chars() -> int:
+    # GLINER_MAX_LENGTH is a token budget; 4 chars/token is the usual estimate.
+    return max(1, settings.gliner_max_length) * 4
+
+
+def _split_text(text: str, max_chars: int) -> list[str]:
+    """Split an oversized text into model-sized windows at paragraph/sentence
+    boundaries, so long inputs are processed instead of rejected."""
+    if len(text) <= max_chars:
+        return [text]
+    windows: list[str] = []
+    start = 0
+    while start < len(text):
+        end = min(start + max_chars, len(text))
+        if end < len(text):
+            # prefer a paragraph, then sentence, then space boundary
+            for sep in ("\n\n", "\n", ". ", " "):
+                cut = text.rfind(sep, start + max_chars // 2, end)
+                if cut != -1:
+                    end = cut + len(sep)
+                    break
+        windows.append(text[start:end])
+        start = end
+    return [w for w in windows if w.strip()] or [text[:max_chars]]
+
+
+def _bounded_text(text: str) -> str:
+    if len(text) > _max_text_chars():
+        raise ValueError(f"text too long: {len(text)} chars (max {_max_text_chars()})")
+    return text
+
+
 class EntityExtractionRequest:
-    """Request for entity extraction from text."""
+    """Request for entity extraction from text (bounds enforced server-side)."""
 
     def __init__(
         self,
@@ -39,22 +89,26 @@ class EntityExtractionRequest:
         labels: list[str] | None = None,
         threshold: float = 0.5,
     ):
-        self.text = text
-        self.labels = labels or _parse_entity_types()
-        self.threshold = threshold
+        self.text = _bounded_text(text)
+        self.labels = _bounded_labels(labels)
+        self.threshold = _bounded_threshold(threshold)
 
 
 class EntityExtractionResponse:
     """Response containing extracted entities."""
 
-    def __init__(self, entities: list[Entity], text: str):
+    def __init__(self, entities: list[Entity], text: str, backend: str = "", fallback: bool = False):
         self.entities = entities
         self.text = text
         self.count = len(entities)
+        self.backend = backend
+        self.fallback = fallback
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "text": self.text,
+            "backend": self.backend,
+            "fallback": self.fallback,
             "entities": [
                 e.to_dict()
                 if hasattr(e, "to_dict")
@@ -72,7 +126,7 @@ class EntityExtractionResponse:
 
 
 class BatchEntityExtractionRequest:
-    """Request for batch entity extraction from multiple texts."""
+    """Request for batch entity extraction from multiple texts (bounded)."""
 
     def __init__(
         self,
@@ -80,18 +134,23 @@ class BatchEntityExtractionRequest:
         labels: list[str] | None = None,
         threshold: float = 0.5,
     ):
-        self.texts = texts
-        self.labels = labels or _parse_entity_types()
-        self.threshold = threshold
+        max_batch = max(1, settings.gliner_batch_size)
+        if len(texts) > max_batch:
+            raise ValueError(f"batch too large: {len(texts)} texts (max {max_batch})")
+        self.texts = [_bounded_text(t) for t in texts]
+        self.labels = _bounded_labels(labels)
+        self.threshold = _bounded_threshold(threshold)
 
 
 class BatchEntityExtractionResponse:
     """Response containing extracted entities for multiple texts."""
 
-    def __init__(self, results: list[list[Entity]], texts: list[str]):
+    def __init__(self, results: list[list[Entity]], texts: list[str], backend: str = "", fallback: bool = False):
         self.results = results
         self.texts = texts
         self.count = len(texts)
+        self.backend = backend
+        self.fallback = fallback
 
     def to_dict(self) -> dict[str, Any]:
         def entity_to_dict(e: Any) -> dict[str, Any]:
@@ -107,6 +166,8 @@ class BatchEntityExtractionResponse:
 
         return {
             "texts": self.texts,
+            "backend": self.backend,
+            "fallback": self.fallback,
             "results": [[entity_to_dict(e) for e in entities] for entities in self.results],
             "count": self.count,
         }
@@ -150,6 +211,39 @@ def _ensure_nlp_enabled() -> None:
 
 
 _spacy_backend: PerceptionBackend | None = None
+_gliner_health: bool | None = None  # cached after first probe
+
+
+def _gliner_ready() -> bool:
+    """Probe the GLiNER service once, cache the result, log a warning on fallback."""
+    global _gliner_health
+    if _gliner_health is None:
+        try:
+            _gliner_health = bool(_call_sync(get_gliner_client().health_check()))
+        except Exception:  # noqa: BLE001  # reason: any failure means "not ready"; we degrade to spaCy
+            _gliner_health = False
+        if not _gliner_health:
+            log.warning(
+                "gliner_unavailable_falling_back_to_spacy",
+                configured_backend=settings.nlp_backend,
+                gliner_url=settings.gliner_url,
+            )
+    return _gliner_health
+
+
+def _active_backend() -> tuple[str, bool]:
+    """Return (active_backend, fell_back). gliner only when configured AND healthy."""
+    if settings.nlp_backend == "spacy":
+        return "spacy", False
+    if _gliner_ready():
+        return "gliner", False
+    return "spacy", True
+
+
+def _reset_nlp_backend_cache() -> None:
+    """Reset the cached GLiNER probe. Test helper."""
+    global _gliner_health
+    _gliner_health = None
 
 
 def _get_spacy_backend() -> PerceptionBackend:
@@ -214,16 +308,51 @@ def nlp_extract_entities(
     if not text or not text.strip():
         return EntityExtractionResponse(entities=[], text=text).to_dict()
 
-    if settings.nlp_backend == "spacy":
-        backend = _get_spacy_backend()
-        detected = _call_sync(backend.detect_entities(text))
-        entities = [_detected_to_entity(d) for d in detected]
-    else:
-        request = EntityExtractionRequest(text=text, labels=labels, threshold=threshold)
-        entities = _call_sync(extract_entities(request.text, labels=request.labels, threshold=request.threshold))
-    response = EntityExtractionResponse(entities=entities, text=text)
+    threshold = _bounded_threshold(threshold)
+    labels = _bounded_labels(labels)
+    max_chars = _max_text_chars()
+
+    active, fell_back = _active_backend()
+    entities: list[Entity] = []
+    # Oversized texts are split into model-sized windows and processed
+    # sequentially; entity offsets are shifted back to whole-text coordinates.
+    for offset, window in _enumerate_windows(text, max_chars):
+        if active == "spacy":
+            backend = _get_spacy_backend()
+            detected = _call_sync(backend.detect_entities(window))
+            entities.extend(
+                Entity(
+                    text=d.text,
+                    label=d.entity_type.value,
+                    start=d.start + offset,
+                    end=d.end + offset,
+                    confidence=d.confidence,
+                )
+                for d in detected
+            )
+        else:
+            request = EntityExtractionRequest(text=window, labels=labels, threshold=threshold)
+            for e in _call_sync(extract_entities(request.text, labels=request.labels, threshold=request.threshold)):
+                entities.append(
+                    Entity(
+                        text=e.text, label=e.label, start=e.start + offset, end=e.end + offset, confidence=e.confidence
+                    )
+                )
+    response = EntityExtractionResponse(entities=entities, text=text, backend=active, fallback=fell_back)
 
     return response.to_dict()
+
+
+def _enumerate_windows(text: str, max_chars: int) -> list[tuple[int, str]]:
+    """[(offset, window)] covering ``text`` in model-sized pieces."""
+    if len(text) <= max_chars:
+        return [(0, text)]
+    out: list[tuple[int, str]] = []
+    start = 0
+    for window in _split_text(text, max_chars):
+        out.append((start, window))
+        start += len(window)
+    return out
 
 
 def nlp_extract_entities_batch(
@@ -256,17 +385,53 @@ def nlp_extract_entities_batch(
     if not texts:
         return BatchEntityExtractionResponse(results=[], texts=[]).to_dict()
 
-    if settings.nlp_backend == "spacy":
-        backend = _get_spacy_backend()
-        all_results: list[list[Entity]] = []
-        for t in texts:
-            detected = _call_sync(backend.detect_entities(t))
-            all_results.append([_detected_to_entity(d) for d in detected])
-        results = all_results
-    else:
-        request = BatchEntityExtractionRequest(texts=texts, labels=labels, threshold=threshold)
-        results = _call_sync(extract_entities_batch(request.texts, labels=request.labels, threshold=request.threshold))
-    response = BatchEntityExtractionResponse(results=results, texts=texts)
+    max_batch = max(1, settings.gliner_batch_size)
+    threshold = _bounded_threshold(threshold)
+    labels = _bounded_labels(labels)
+
+    active, fell_back = _active_backend()
+    all_results: list[list[Entity]] = []
+    max_chars = _max_text_chars()
+    # Oversized batches are processed in bounded chunks; oversized texts are
+    # split into windows with offset-adjusted entities (per-text results stay
+    # aligned with the input order).
+    for i in range(0, len(texts), max_batch):
+        chunk = texts[i : i + max_batch]
+        chunk_results: list[list[Entity]] = []
+        for t in chunk:
+            per_text: list[Entity] = []
+            for offset, window in _enumerate_windows(t, max_chars):
+                if active == "spacy":
+                    backend = _get_spacy_backend()
+                    detected = _call_sync(backend.detect_entities(window))
+                    per_text.extend(
+                        Entity(
+                            text=d.text,
+                            label=d.entity_type.value,
+                            start=d.start + offset,
+                            end=d.end + offset,
+                            confidence=d.confidence,
+                        )
+                        for d in detected
+                    )
+                else:
+                    request = EntityExtractionRequest(text=window, labels=labels, threshold=threshold)
+                    for e in _call_sync(
+                        extract_entities(request.text, labels=request.labels, threshold=request.threshold)
+                    ):
+                        per_text.append(
+                            Entity(
+                                text=e.text,
+                                label=e.label,
+                                start=e.start + offset,
+                                end=e.end + offset,
+                                confidence=e.confidence,
+                            )
+                        )
+            chunk_results.append(per_text)
+        all_results.extend(chunk_results)
+    results = all_results
+    response = BatchEntityExtractionResponse(results=results, texts=texts, backend=active, fallback=fell_back)
 
     return response.to_dict()
 
@@ -287,21 +452,39 @@ def nlp_health_check() -> dict[str, Any]:
     if not settings.nlp_enabled:
         return NLPHealthCheckResponse(healthy=False, backend=settings.nlp_backend).to_dict()
 
-    if settings.nlp_backend == "spacy":
+    active, fell_back = _active_backend()
+    if active == "spacy":
         try:
             backend = _get_spacy_backend()
             # Run a quick entity extraction as health check
             _call_sync(backend.detect_entities("health check test"))
-            return NLPHealthCheckResponse(healthy=True, backend=settings.nlp_backend).to_dict()
-        except Exception:
-            return NLPHealthCheckResponse(healthy=False, backend=settings.nlp_backend).to_dict()
+            healthy = True
+        except Exception:  # noqa: BLE001  # reason: falls back to unhealthy on failure (in nlp_health_check)
+            healthy = False
+    else:
+        healthy = True  # _gliner_ready() already probed the service
+    return {
+        "healthy": healthy,
+        "backend": active,
+        "configured_backend": settings.nlp_backend,
+        "fallback": fell_back,
+    }
 
-    try:
-        gliner = get_gliner_client()
-        healthy = _call_sync(gliner.health_check())
-        return NLPHealthCheckResponse(healthy=healthy, backend=settings.nlp_backend).to_dict()
-    except Exception:
-        return NLPHealthCheckResponse(healthy=False, backend=settings.nlp_backend).to_dict()
+
+def nlp_active_backend() -> dict[str, Any]:
+    """Report which NLP backend is configured vs. actually serving requests.
+
+    Agents call this at extraction time to record provenance on knowledge
+    packs (which backend + labels produced the entities).
+    """
+    active, fell_back = _active_backend()
+    return {
+        "configured_backend": settings.nlp_backend,
+        "active_backend": active,
+        "fallback": fell_back,
+        "entity_types": _parse_entity_types(),
+        "nlp_enabled": settings.nlp_enabled,
+    }
 
 
 def nlp_get_supported_entity_types() -> dict[str, Any]:

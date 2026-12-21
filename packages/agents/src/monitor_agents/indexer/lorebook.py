@@ -12,11 +12,17 @@ prompts/memory_extraction.py and prompts/session_ingest.py.
 
 from __future__ import annotations
 
+import structlog
+
 import json
 import re
 
 import dspy
 from monitor_data.schemas.lorebook import LorebookEntryDraft
+
+from monitor_agents.book_prompts import apply_fiction_preamble
+
+log = structlog.get_logger()
 
 # ---------------------------------------------------------------------------
 # Signatures — declared as dspy.Signature classes so the framework can
@@ -24,6 +30,7 @@ from monitor_data.schemas.lorebook import LorebookEntryDraft
 # ---------------------------------------------------------------------------
 
 
+@apply_fiction_preamble
 class LorebookKeywordExtractionSignature(dspy.Signature):  # type: ignore[misc]
     """Extract 3-8 lowercase trigger keywords from a piece of lore text.
 
@@ -41,6 +48,7 @@ class LorebookKeywordExtractionSignature(dspy.Signature):  # type: ignore[misc]
     )
 
 
+@apply_fiction_preamble
 class LorebookIngestionSignature(dspy.Signature):  # type: ignore[misc]
     """Propose one lorebook entry from a document chunk.
 
@@ -122,8 +130,8 @@ class LorebookKeywordExtractor(dspy.Module):  # type: ignore[misc]
             keywords = json.loads(str(raw).strip())
             if isinstance(keywords, list) and all(isinstance(k, str) for k in keywords):
                 return [k.lower().strip() for k in keywords[:8] if k.strip()]
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in forward)
+            log.debug("LLM keyword extraction not usable; using fallback keywords", exc_info=True)
         return _fallback_keywords(content)
 
 
@@ -163,7 +171,7 @@ class LorebookIngestionModule(dspy.Module):  # type: ignore[misc]
                 tags=list(draft.get("tags") or []),
                 confidence=float(draft.get("confidence", 0.5)),
             )
-        except Exception:
+        except Exception:  # noqa: BLE001  # reason: falls back to `LorebookEntryDraft(` on failure (in forward)
             return LorebookEntryDraft(
                 keywords=[],
                 content=chunk[:500],

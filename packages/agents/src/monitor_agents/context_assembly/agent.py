@@ -15,17 +15,22 @@ This agent is called from scene_loop.load_context().
 
 from __future__ import annotations
 
+import structlog
+
 import asyncio
 import contextlib
 import hashlib
 import json
 import logging
 import time
+from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID
 
 from monitor_data.config import settings
 from monitor_data.schemas.llm_config import ModelRole
+from monitor_data.tenancy import acting_owner, game_system_scope
+from monitor_data.tools.temporal_tools import get_current_facts
 
 from monitor_agents.base import BaseAgent
 from monitor_agents.context_assembly.context_assembly import QueryFormulationModule
@@ -56,6 +61,8 @@ from monitor_agents.utils.source_scope_support import (
     derive_source_scope,
     rank_snippets_with_source_scope,
 )
+
+log = structlog.get_logger()
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +143,66 @@ def _unwrap_search_results(raw: Any) -> list[dict[str, Any]]:
     return items
 
 
+def compress_story_ledger(
+    entries: list[dict[str, Any]],
+    *,
+    full_entries: int = 2,
+    max_tokens: int = 1200,
+) -> list[dict[str, Any]]:
+    """Fit a story's ledger into a prompt.
+
+    The last entries are kept in full — the GM needs the detail of what just
+    happened — and the older ones are compressed to one line each. When the
+    block still does not fit the budget, the oldest lines go first and the
+    remaining summaries are shortened.
+
+    Args:
+        entries: The ledger entries, oldest first.
+        full_entries: How many of the newest entries stay in full.
+        max_tokens: The token budget for the whole block.
+
+    Returns:
+        The entries to hand to the model.
+    """
+    items = [dict(entry) for entry in entries if isinstance(entry, dict)]
+    if not items:
+        return []
+
+    if len(items) <= full_entries:
+        recent, older = items, []
+    else:
+        recent, older = items[-full_entries:], items[:-full_entries]
+
+    compressed = [_compress_ledger_entry(entry) for entry in older]
+    block = [*compressed, *recent]
+
+    while compressed and count_tokens(json.dumps(block, default=str)) > max_tokens:
+        compressed.pop(0)
+        block = [*compressed, *recent]
+
+    while count_tokens(json.dumps(block, default=str)) > max_tokens:
+        longest = max(block, key=lambda entry: len(str(entry.get("summary") or "")))
+        summary = str(longest.get("summary") or "")
+        if len(summary) <= 200:
+            break
+        longest["summary"] = summary[: max(200, int(len(summary) * 0.8))]
+
+    return block
+
+
+def _compress_ledger_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Compress one ledger entry to a single line."""
+    summary = " ".join(str(entry.get("summary") or "").split())
+    first_sentence = summary.split(". ")[0].strip()
+    if len(first_sentence) > 200:
+        first_sentence = first_sentence[:197] + "..."
+    return {
+        "scene_index": entry.get("scene_index"),
+        "summary": first_sentence,
+        "compressed": True,
+    }
+
+
 class ContextAssembly(BaseAgent):
     """
     Assembles ranked, relevance-filtered context from all three data sources.
@@ -178,7 +245,7 @@ class ContextAssembly(BaseAgent):
             from monitor_data.db.redis import get_redis_client
 
             return get_redis_client().get_json(key)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _cache_get_json)
             logger.debug("Redis cache get failed for %s: %s", key, exc)
             return None
 
@@ -187,7 +254,7 @@ class ContextAssembly(BaseAgent):
             from monitor_data.db.redis import get_redis_client
 
             get_redis_client().set_json(key, value, ttl=ttl)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _cache_set_json)
             logger.debug("Redis cache set failed for %s: %s", key, exc)
 
     @staticmethod
@@ -255,11 +322,16 @@ class ContextAssembly(BaseAgent):
         system_source_id: str | None = None,
         pack_id: str | None = None,
         actor_context: dict[str, Any] | None = None,
+        check_time: datetime | None = None,
     ) -> dict[str, Any]:
         """
         Assemble full scene context (entities + memories + recent turns + game system).
 
         Called by scene_loop.load_context() at the start of each scene.
+
+        Args:
+            check_time: The in-world time the facts are judged at. Defaults to
+                now.
 
         Returns:
             {
@@ -270,6 +342,8 @@ class ContextAssembly(BaseAgent):
                 "game_system": {...},  # compact game system rules/stats for narrator & resolver
                 "summary":     str,   # only if player_action is provided
                 "actor":       {...}, # optional actor details (Gap 1)
+                "story_ledger": [...], # the campaign's memory, newest last
+                "facts":       [...], # canon facts, oldest first
             }
         """
         cache_key = self._cache_key(
@@ -282,13 +356,16 @@ class ContextAssembly(BaseAgent):
             system_source_id or pack_id or "default",
             player_action or "",
             json.dumps(actor_context or {}, sort_keys=True, default=str),
+            # The canon is judged at this point in the world's time, so the
+            # cached context belongs to that moment only.
+            check_time.isoformat() if check_time else "now",
         )
         cached = self._cache_get_json(cache_key)
         if isinstance(cached, dict):
             return cached
 
         t_embed = time.perf_counter()
-        entities, turns, game_system, plot_threads = await asyncio.gather(
+        entities, turns, game_system, plot_threads, ledger = await asyncio.gather(
             self._fetch_entities(scene_id),
             self._fetch_recent_turns(scene_id),
             self._fetch_game_system(
@@ -299,6 +376,7 @@ class ContextAssembly(BaseAgent):
                 pack_id=pack_id,
             ),
             self._fetch_plot_threads(story_id),
+            self._fetch_story_ledger(story_id),
         )
         source_profile = await self._fetch_runtime_profile(
             system_name=game_system.get("name") if isinstance(game_system, dict) else None,
@@ -324,6 +402,12 @@ class ContextAssembly(BaseAgent):
             memory_query,
             universe_id=universe_id,
             limit=8,
+        )
+        # The canon as it stands right now: superseded versions dropped,
+        # dated facts in chronological order.
+        canon_facts = await self._fetch_canon_facts(
+            universe_id,
+            check_time=check_time or datetime.now(UTC),
         )
         logger.info("SCENE_SPAN embed=%.0fms", (time.perf_counter() - t_embed) * 1000)
 
@@ -380,7 +464,7 @@ class ContextAssembly(BaseAgent):
                     profile_context += "\n\nRELEVANT LOREBOOK ENTRIES:\n" + "\n".join(lorebook_after)
                 if lorebook_depth:
                     profile_context += "\n\nLOREBOOK (@DEPTH):\n" + "\n".join(lorebook_depth)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in assemble)
                 logger.warning(f"Failed to inject lorebook entries: {e}")
 
         result: dict[str, Any] = {
@@ -392,6 +476,11 @@ class ContextAssembly(BaseAgent):
             "source_profile": source_profile,
             "plot_threads": plot_threads,
             "lorebook_entries": matched_lore,
+            # The campaign's memory: the last entries in full, the older
+            # ones compressed to a line each.
+            "story_ledger": compress_story_ledger(ledger),
+            # The canon as it stands now, oldest first.
+            "facts": canon_facts,
         }
 
         if actor_context:
@@ -729,7 +818,7 @@ class ContextAssembly(BaseAgent):
                     "filter": filter_dict,
                 },
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _fetch_knowledge)
             logger.debug("_fetch_knowledge: qdrant_search failed: %s", exc)
             self._cache_set_json(cache_key, [], ttl=self._ttl(short=True))
             return []
@@ -795,7 +884,7 @@ class ContextAssembly(BaseAgent):
                 import anyio
 
                 await anyio.to_thread.run_sync(mongodb_increment_memory_access, ids)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _fetch_memories)
             logger.debug("_search_memories: access_count increment failed: %s", exc)
         self._cache_set_json(cache_key, memories, ttl=self._ttl(short=True))
         return memories
@@ -851,9 +940,95 @@ class ContextAssembly(BaseAgent):
 
             self._cache_set_json(cache_key, threads, ttl=self._ttl(short=True))
             return cast(list[dict[str, Any]], threads)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _fetch_plot_threads)
             logger.debug("_fetch_plot_threads failed: %s", exc)
             return []
+
+    async def _fetch_story_ledger(self, story_id: UUID) -> list[dict[str, Any]]:
+        """Fetch the story's ledger from MongoDB via MCP.
+
+        The ledger is the campaign's own memory: one entry per finished
+        scene, oldest first.
+        """
+        cache_key = self._cache_key("story_ledger", story_id)
+        cached = self._cache_get_json(cache_key)
+        if isinstance(cached, list):
+            return cast(list[dict[str, Any]], cached)
+
+        try:
+            raw = await self.call_tool(
+                "mongodb_list_story_ledger_entries",
+                {"story_id": str(story_id), "limit": 50},
+            )
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _fetch_story_ledger)
+            logger.debug("_fetch_story_ledger failed: %s", exc)
+            return []
+
+        payload = raw
+        if isinstance(raw, str):
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                return []
+        if isinstance(payload, dict):
+            payload = payload.get("entries") or []
+        if not isinstance(payload, list):
+            return []
+
+        entries = [entry for entry in payload if isinstance(entry, dict)]
+        self._cache_set_json(cache_key, entries, ttl=self._ttl(short=True))
+        return entries
+
+    async def _fetch_canon_facts(
+        self,
+        universe_id: str | None,
+        *,
+        check_time: datetime,
+    ) -> list[dict[str, Any]]:
+        """Fetch the universe's canon facts, ordered by their in-world time.
+
+        Facts a newer fact has replaced are dropped, and so are the ones that
+        are not valid at ``check_time``: what is left is the world as it
+        stands now, oldest first.
+        """
+        if not universe_id:
+            return []
+
+        cache_key = self._cache_key("universe_facts", universe_id, check_time.isoformat())
+        cached = self._cache_get_json(cache_key)
+        if isinstance(cached, list):
+            return cast(list[dict[str, Any]], cached)
+
+        try:
+            raw = await self.call_tool(
+                "neo4j_list_facts",
+                {
+                    "filters": {
+                        "universe_id": universe_id,
+                        "status": "active",
+                        "limit": 50,
+                    }
+                },
+            )
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _fetch_canon_facts)
+            logger.debug("_fetch_canon_facts failed: %s", exc)
+            return []
+
+        payload = raw
+        if isinstance(raw, str):
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                return []
+        if isinstance(payload, dict):
+            payload = payload.get("facts") or []
+        if not isinstance(payload, list):
+            return []
+
+        facts = [fact for fact in payload if isinstance(fact, dict)]
+        current = get_current_facts(facts, check_time)
+        self._cache_set_json(cache_key, current, ttl=self._ttl(short=True))
+        return current
 
     async def _search_memories(
         self,
@@ -898,7 +1073,7 @@ class ContextAssembly(BaseAgent):
                 import anyio
 
                 await anyio.to_thread.run_sync(mongodb_increment_memory_access, ids)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _search_memories)
             logger.debug("_fetch_memories: access_count increment failed: %s", exc)
         self._cache_set_json(cache_key, memories, ttl=self._ttl(short=True))
         return memories
@@ -919,7 +1094,8 @@ class ContextAssembly(BaseAgent):
                 continue
             try:
                 doc = await self.call_tool("mongodb_get_memory", {"memory_id": str(memory_id)})
-            except Exception:
+            except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _hydrate_memory_texts)
+                log.debug("memory lookup failed; skipping chunk", exc_info=True)
                 continue
             if isinstance(doc, dict) and doc.get("text"):
                 item["text"] = doc["text"]
@@ -1120,7 +1296,7 @@ class ContextAssembly(BaseAgent):
                     "limit": 12,
                 },
             )
-        except Exception:
+        except Exception:  # noqa: BLE001  # reason: falls back to `None` on failure (in _collect_traversal_candidates)
             ranked_paths_raw = None
 
         ranked_paths: list[dict[str, Any]] = []
@@ -1175,7 +1351,7 @@ class ContextAssembly(BaseAgent):
                         "rel_types": preferred_rel_types,
                     },
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001  # reason: falls back to `None` on failure (in _collect_traversal_candidates)
                 raw = None
 
             if raw is not None:
@@ -1200,7 +1376,7 @@ class ContextAssembly(BaseAgent):
                             }
                         },
                     )
-                except Exception:
+                except Exception:  # noqa: BLE001  # reason: falls back to `None` on failure (in _collect_traversal_candidates)
                     fallback_raw = None
 
                 if fallback_raw is not None:
@@ -1267,7 +1443,7 @@ class ContextAssembly(BaseAgent):
                     "neo4j_get_entity",
                     {"entity_id": str(counterpart_id)},
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001  # reason: falls back to `None` on failure (in _collect_traversal_candidates)
                 entity_raw = None
 
             counterpart: dict[str, Any] = {}
@@ -1348,7 +1524,8 @@ class ContextAssembly(BaseAgent):
 
                 mdb = get_mongodb_client()
                 col = mdb.get_collection("game_systems")
-                return col.find_one({"system_id": resolved_system_id}, projection={"_id": 0}) or {}
+                query = {"system_id": resolved_system_id, **game_system_scope()}
+                return col.find_one(query, projection={"_id": 0}) or {}
 
             doc = await asyncio.to_thread(_load_game_system)
             if doc:
@@ -1367,13 +1544,18 @@ class ContextAssembly(BaseAgent):
                 )
             self._cache_set_json(cache_key, {}, ttl=self._ttl(short=True))
             return {}
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _load_game_system)
             logger.debug("_fetch_game_system failed: %s", exc)
             return {}
 
     async def _fetch_runtime_profile(self, system_name: str | None = None) -> dict[str, Any]:
-        """Fetch the freshest embedded source profile that matches the active system when possible."""
-        cache_key = self._cache_key("runtime_profile", system_name or "default")
+        """Fetch the freshest embedded source profile that matches the active system when possible.
+
+        Only from the acting owner's packs: the profile goes into the
+        narrator's context, so anyone else's would be their book in this game.
+        """
+        owner = acting_owner()
+        cache_key = self._cache_key("runtime_profile", owner or "local", system_name or "default")
         cached = self._cache_get_json(cache_key)
         if isinstance(cached, dict):
             return cached
@@ -1392,6 +1574,7 @@ class ContextAssembly(BaseAgent):
                         KnowledgePackFilter(
                             system_name=system_name,
                             status=KnowledgePackStatus.READY,
+                            owner_id=owner,
                             limit=10,
                         )
                     )
@@ -1406,6 +1589,7 @@ class ContextAssembly(BaseAgent):
                     fallback = mongodb_list_knowledge_packs(
                         KnowledgePackFilter(
                             status=KnowledgePackStatus.READY,
+                            owner_id=owner,
                             limit=20,
                         )
                     )
@@ -1463,7 +1647,7 @@ class ContextAssembly(BaseAgent):
                         )
             self._cache_set_json(cache_key, normalized, ttl=self._ttl())
             return normalized
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _load_candidates)
             logger.debug("_fetch_runtime_profile failed: %s", exc)
             return {}
 

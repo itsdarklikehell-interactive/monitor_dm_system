@@ -243,22 +243,17 @@ def test_authority_matrix_matches_actual_neo4j_tools():
     """
     from monitor_data.tools import neo4j_tools
 
-    exported = sorted(
-        n for n in dir(neo4j_tools)
-        if not n.startswith("_") and n.startswith("neo4j_")
-    )
+    exported = sorted(n for n in dir(neo4j_tools) if not n.startswith("_") and n.startswith("neo4j_"))
     neo4j_matrix_entries = [t for t in AUTHORITY_MATRIX if t.startswith("neo4j_")]
 
     missing_from_matrix = [t for t in exported if t not in AUTHORITY_MATRIX]
     assert not missing_from_matrix, (
-        f"Tools exported from neo4j_tools but missing from AUTHORITY_MATRIX: "
-        f"{missing_from_matrix}"
+        f"Tools exported from neo4j_tools but missing from AUTHORITY_MATRIX: {missing_from_matrix}"
     )
 
     stale_matrix_entries = [t for t in neo4j_matrix_entries if t not in set(exported)]
     assert not stale_matrix_entries, (
-        f"AUTHORITY_MATRIX has neo4j entries with no matching exported tool: "
-        f"{stale_matrix_entries}"
+        f"AUTHORITY_MATRIX has neo4j entries with no matching exported tool: {stale_matrix_entries}"
     )
 
 
@@ -270,8 +265,18 @@ def test_authority_matrix_writes_require_canonkeeper():
     tick_agendas).
     """
     write_verbs = (
-        "create", "update", "delete", "save", "merge", "split",
-        "batch", "ensure", "tick", "fork", "add", "remove",
+        "create",
+        "update",
+        "delete",
+        "save",
+        "merge",
+        "split",
+        "batch",
+        "ensure",
+        "tick",
+        "fork",
+        "add",
+        "remove",
     )
     # Tools with names ending in _set or _state_tags don't match canonical
     # write-verb patterns; we still verify they require CanonKeeper separately
@@ -294,13 +299,40 @@ def test_authority_matrix_writes_require_canonkeeper():
         if tool_name in shared_with_others:
             assert "CanonKeeper" in allowed, f"{tool_name} must allow CanonKeeper"
         else:
-            assert allowed == ["CanonKeeper"], (
-                f"{tool_name} should only allow CanonKeeper, got {allowed}"
-            )
+            assert allowed == ["CanonKeeper"], f"{tool_name} should only allow CanonKeeper, got {allowed}"
 
     # _state_tags writes are CanonKeeper-only
     for tag_tool in ("neo4j_set_state_tags", "neo4j_update_state_tags"):
         if tag_tool in AUTHORITY_MATRIX:
-            assert AUTHORITY_MATRIX[tag_tool] == ["CanonKeeper"], (
-                f"{tag_tool} should only allow CanonKeeper"
-            )
+            assert AUTHORITY_MATRIX[tag_tool] == ["CanonKeeper"], f"{tag_tool} should only allow CanonKeeper"
+
+
+# =============================================================================
+# TESTS: story ledger tools (join task 10)
+# =============================================================================
+
+
+def test_only_the_story_agent_and_canonkeeper_append_to_the_ledger():
+    """The ledger's writer is the story agent (identity "story"); CanonKeeper,
+    the canon authority, is the only other identity allowed."""
+    assert AUTHORITY_MATRIX["mongodb_append_story_ledger_entry"] == ["story", "CanonKeeper"]
+    assert check_authority("mongodb_append_story_ledger_entry", "story") is True
+    assert check_authority("mongodb_append_story_ledger_entry", "CanonKeeper") is True
+    assert check_authority("mongodb_append_story_ledger_entry", "Narrator") is False
+    assert check_authority("mongodb_append_story_ledger_entry", "ContextAssembly") is False
+
+
+def test_the_ledger_stays_readable_by_its_readers():
+    """The list tool is fed to ContextAssembly and the recap on every scene."""
+    assert check_authority("mongodb_list_story_ledger_entries", "ContextAssembly") is True
+    assert check_authority("mongodb_list_story_ledger_entries", "RecapAgent") is True
+    assert check_authority("mongodb_list_story_ledger_entries", "Narrator") is True
+
+
+def test_the_ledger_append_is_enforced_by_require_authority():
+    """The enforcement point raises for any agent but the story agent."""
+    with pytest.raises(AuthorizationError) as excinfo:
+        require_authority("mongodb_append_story_ledger_entry", "Narrator")
+    assert excinfo.value.tool_name == "mongodb_append_story_ledger_entry"
+    # The one authorized identity passes the same gate.
+    require_authority("mongodb_append_story_ledger_entry", "story")

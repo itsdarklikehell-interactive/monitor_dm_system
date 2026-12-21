@@ -139,6 +139,8 @@ class Session(BaseModel):
     # P1.4 — persisted wrap-up artifacts (additive; old docs read as None).
     recap_text: str | None = None
     wrapped_up_at: str | None = None
+    # P3.3 — GM archive flag for recordings (additive; old docs read as None).
+    archived: bool | None = None
 
 
 class Message(BaseModel):
@@ -150,6 +152,22 @@ class Message(BaseModel):
     metadata: dict[str, Any] = {}
     chat_mode: str = "ic"  # "ic" | "ooc"
     character_id: str | None = None
+    # G03 (CF-1 amendment) — mid-session strike/edit of logged entries.
+    struck: bool = False
+    struck_at: str | None = None
+    edited_at: str | None = None
+
+
+class RewindResponse(BaseModel):
+    """Result of rewinding (UX-6 undo / edit / regenerate).
+
+    ``removed`` counts the excised exchange: the final player message plus
+    every GM/system message after it. ``last_player_text`` is that player
+    message's content — the text edit/regenerate re-fill the composer with.
+    """
+
+    removed: int
+    last_player_text: str | None = None
 
 
 class SessionStateResponse(BaseModel):
@@ -180,6 +198,12 @@ class SessionPatch(BaseModel):
     story_id: str | None = None
     chat_mode: str | None = None
     roll_model: str | None = None
+    # P-16 / join Task 7: switch the active speaker immediately (the cast
+    # panel), instead of waiting for the next sent IC message. Ownership-
+    # checked like the other controlled-character paths.
+    speaker_character_id: str | None = None
+    # P3.3 — archive flag for gm_assistant recordings.
+    archived: bool | None = None
 
 
 class StoryResponse(BaseModel):

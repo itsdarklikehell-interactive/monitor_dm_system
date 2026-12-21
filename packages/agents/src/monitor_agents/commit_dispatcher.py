@@ -107,6 +107,11 @@ class CommitDispatcherMixin:
         mongodb = get_mongodb_client()
         proposals_coll = mongodb.get_collection("proposed_changes")
         proposal_id = str(proposal.get("proposal_id") or "")
+        content = proposal.get("content") or proposal.get("payload") or {}
+        if isinstance(content, dict) and "knowledge_correction" in content:
+            if proposal.get("knowledge_correction_applied"):
+                return
+            raise ValueError("Knowledge corrections cannot yet be committed safely")
         # Reset the per-commit neo4j-id stash used by the audit trail.
         self._last_commit_neo4j_id = None
 
@@ -240,5 +245,5 @@ class CommitDispatcherMixin:
                 transaction_id=_maybe_uuid(doc.get("scene_id")),
             )
             mongodb_append_change_log(entry)
-        except Exception:  # pragma: no cover — auditing is non-critical
+        except Exception:  # pragma: no cover — auditing is non-critical  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _maybe_uuid)
             logger.debug("change_log audit skipped for %s", proposal_id, exc_info=True)

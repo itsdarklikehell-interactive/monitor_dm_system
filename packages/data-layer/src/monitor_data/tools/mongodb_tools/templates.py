@@ -8,6 +8,7 @@ Use Case: DL-17
 
 import logging
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 from monitor_data.db.mongodb import get_mongodb_client
@@ -73,9 +74,11 @@ def mongodb_list_entity_templates(filters: EntityTemplateFilter) -> EntityTempla
     client = get_mongodb_client()
     collection = client.get_collection("entity_templates")
 
-    query = {}
+    query: dict[str, Any] = {}
     if filters.universe_id:
         query["universe_id"] = str(filters.universe_id)
+    if filters.universe_ids is not None:
+        query["universe_id"] = {"$in": [str(u) for u in filters.universe_ids]}
     if filters.entity_type:
         query["entity_type"] = filters.entity_type.value
     if filters.parent_template_id:
@@ -96,9 +99,10 @@ def mongodb_update_entity_template(template_id: UUID, params: EntityTemplateUpda
 
     update_data = params.model_dump(exclude_unset=True)
     if not update_data:
-        res = mongodb_get_entity_template(template_id)
-    assert res
-    return res
+        current = mongodb_get_entity_template(template_id)
+        if current is None:
+            raise ValueError(f"Entity template {template_id} not found")
+        return current
 
     update_data["updated_at"] = datetime.now(UTC)
 
@@ -112,7 +116,9 @@ def mongodb_update_entity_template(template_id: UUID, params: EntityTemplateUpda
     if result.matched_count == 0:
         raise ValueError(f"Entity template {template_id} not found")
 
-    return mongodb_get_entity_template(template_id)
+    updated = mongodb_get_entity_template(template_id)
+    assert updated
+    return updated
 
 
 def mongodb_delete_entity_template(template_id: UUID) -> bool:

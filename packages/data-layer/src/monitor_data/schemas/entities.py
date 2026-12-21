@@ -132,6 +132,9 @@ class EntityFilter(BaseModel):
     """Filter parameters for listing entities."""
 
     universe_id: UUID | None = None
+    # Ownership allowlist (caller's owned worlds); applied in Cypher BEFORE
+    # pagination. Empty list matches nothing — never an unscoped fallback.
+    universe_ids: list[UUID] | None = None
     entity_type: EntityType | None = None
     is_archetype: bool | None = None
     name: str | None = Field(
@@ -216,6 +219,7 @@ class EntityBatchDeleteRequest(BaseModel):
 
     entity_ids: list[UUID] = Field(min_length=1, max_length=100)
     force: bool = Field(default=False, description="Force delete even if entity has relationships")
+    continue_on_error: bool = Field(default=False)
 
 
 class EntityBatchDeleteResponse(BaseModel):
@@ -259,6 +263,12 @@ class LevelUpRequest(BaseModel):
 
     scene_id: str | None = None
     system_id: str | None = None
+    # Join task 8: the player's chosen upgrades from the progression offer
+    # (ProgressionLoop.apply_upgrade). Optional — a plain level-up does not
+    # carry a selection.
+    upgrade_ids: list[str] = Field(default_factory=list)
+    available_xp: int = Field(0, description="The scene's XP award being spent (bounds the selection).")
+    universe_id: str | None = Field(None, description="Universe of the chosen upgrades (required with upgrade_ids).")
 
 
 class DowntimeResponse(BaseModel):
@@ -272,4 +282,3 @@ class DowntimeResponse(BaseModel):
     available_features: list[str] = Field(default_factory=list)
     available_resource_increases: dict[str, Any] = Field(default_factory=dict)
     message: str = ""
-

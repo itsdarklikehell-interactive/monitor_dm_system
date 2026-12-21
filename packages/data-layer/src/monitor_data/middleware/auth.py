@@ -40,6 +40,8 @@ AUTHORITY_MATRIX = {
     "neo4j_create_entity": ["CanonKeeper"],
     "neo4j_get_entity": ["*"],
     "neo4j_list_entities": ["*"],
+    "neo4j_list_archetypes": ["*"],
+    "neo4j_search_entities": ["*"],
     "neo4j_update_entity": ["CanonKeeper"],
     "neo4j_delete_entity": ["CanonKeeper"],
     "neo4j_tick_agendas": ["CanonKeeper", "StoryLoop"],
@@ -77,12 +79,16 @@ AUTHORITY_MATRIX = {
     "neo4j_get_story": ["*"],
     "neo4j_list_stories": ["*"],
     "neo4j_update_story": ["CanonKeeper"],
+    "neo4j_update_story_status": ["CanonKeeper"],
     # =========================================================================
     # NEO4J OPERATIONS - Sources
     # =========================================================================
     "neo4j_create_source": ["CanonKeeper", "IngestionPipeline"],
     "neo4j_delete_source": ["CanonKeeper", "IngestionPipeline"],
     "neo4j_get_source": ["*"],
+    # A record of the file's structure, never canon, but still written only by CanonKeeper (I-17).
+    "neo4j_merge_book_tree": ["CanonKeeper"],
+    "neo4j_delete_book_tree": ["CanonKeeper"],
     # =========================================================================
     # NEO4J OPERATIONS - Mechanics (AbilitySystem, Track, Condition)
     # =========================================================================
@@ -119,13 +125,14 @@ AUTHORITY_MATRIX = {
     "neo4j_batch_delete_entities": ["CanonKeeper"],
     "neo4j_save_template": ["CanonKeeper"],
     "neo4j_get_universe_state": ["*"],
+    "neo4j_export_world_canon": ["*"],  # read-only; marketplace world export (MP-10)
     # =========================================================================
     # MONGODB OPERATIONS - Scenes
     # =========================================================================
     "mongodb_create_scene": ["CanonKeeper", "Narrator"],
     "mongodb_get_scene": ["*"],
     "mongodb_get_scene_summary": ["*"],
-    "mongodb_update_scene": ["CanonKeeper", "Narrator"],
+    "mongodb_update_scene": ["CanonKeeper", "Narrator", "ApplicationExitHandler"],
     "mongodb_list_scenes": ["*"],
     # =========================================================================
     # MONGODB OPERATIONS - Turns
@@ -134,6 +141,31 @@ AUTHORITY_MATRIX = {
     "mongodb_get_recent_turns": ["*"],
     "mongodb_get_turns": ["*"],
     "mongodb_undo_turn": ["*"],
+    # =========================================================================
+    # MONGODB OPERATIONS - Session Recorder entries (CF-1 / G03)
+    # =========================================================================
+    "mongodb_get_session_entry": ["*"],
+    "mongodb_list_session_entries": ["*"],
+    # "IngestionPipeline" — the wiring audit attributes static call_tool
+    # invocations from ingestion/*.py to that agent type.
+    "mongodb_update_session_entry": [
+        "SessionIngestAgent",
+        "CaptureInsightAgent",
+        "IngestionPipeline",
+        "CanonKeeper",
+    ],
+    "mongodb_delete_session_entry": [
+        "SessionIngestAgent",
+        "CaptureInsightAgent",
+        "IngestionPipeline",
+        "CanonKeeper",
+    ],
+    "mongodb_restore_session_entry": [
+        "SessionIngestAgent",
+        "CaptureInsightAgent",
+        "IngestionPipeline",
+        "CanonKeeper",
+    ],
     # =========================================================================
     # MONGODB OPERATIONS - Proposals (Legacy - kept for backward compatibility)
     # =========================================================================
@@ -148,13 +180,33 @@ AUTHORITY_MATRIX = {
     "mongodb_get_proposed_change": ["*"],
     "mongodb_list_proposed_changes": ["*"],
     "mongodb_update_proposed_change": ["CanonKeeper"],
+    # CF-8 — defer/edit are review-surface writes, still behind CanonKeeper
+    # authority when invoked through MCP.
+    "mongodb_defer_proposed_change": ["CanonKeeper"],
+    "mongodb_edit_proposed_change": ["CanonKeeper"],
+    # G03 (CF-1 amendment) — the GM's at-table retract/undo of a queued
+    # capture proposal; pending → rejected with the strike reason.
+    "mongodb_retract_proposed_change": [
+        "CaptureInsightAgent",
+        "SessionIngestAgent",
+        "IngestionPipeline",
+        "CanonKeeper",
+    ],
+    "mongodb_restore_retracted_proposal": [
+        "CaptureInsightAgent",
+        "SessionIngestAgent",
+        "IngestionPipeline",
+        "CanonKeeper",
+    ],
+    # G-9 Phase 2 — stamping the advisory review flag is a CanonKeeper write.
+    "mongodb_flag_proposal_review": ["CanonKeeper"],
     # (Memory operations moved to DL-7 section below)
     # =========================================================================
     # MONGODB OPERATIONS - Character Sheets
     # =========================================================================
-    "mongodb_create_character_sheet": ["CanonKeeper"],
+    "mongodb_create_character_sheet": ["CanonKeeper", "CharacterCreator"],
     "mongodb_get_character_sheet": ["*"],
-    "mongodb_update_character_sheet": ["CanonKeeper"],
+    "mongodb_update_character_sheet": ["CanonKeeper", "CharacterCreator"],
     # =========================================================================
     # MONGODB OPERATIONS - Documents
     # =========================================================================
@@ -238,6 +290,12 @@ AUTHORITY_MATRIX = {
     "neo4j_get_scene_relevant_entities": ["*"],
     "neo4j_get_entity_neighborhood": ["*"],
     "neo4j_find_ranked_paths": ["*"],
+    "neo4j_universe_connected_components": ["*"],
+    "neo4j_universe_node_similarity": ["*"],
+    "neo4j_universe_centrality": ["*"],
+    "neo4j_shortest_path": ["*"],
+    "neo4j_graph_algorithms_available": ["*"],
+    "neo4j_universe_quality_report": ["*"],
     # =========================================================================
     # MONGODB OPERATIONS - Snippets
     # =========================================================================
@@ -249,12 +307,28 @@ AUTHORITY_MATRIX = {
     "mongodb_get_story_outline": ["*"],
     "mongodb_update_story_outline": ["WorldArchitect", "Narrator"],
     # =========================================================================
+    # MONGODB OPERATIONS - Story Ledger (ST-1 / DL-4)
+    # =========================================================================
+    # The story agent appends: it is the writer of the campaign's ledger and
+    # its BaseAgent identity is "story" (``StoryAgent``). CanonKeeper is also
+    # allowed as the canon authority; the sealed wiring audit attributes calls
+    # from ``story/`` to it. Reads stay open: the ledger is fed to
+    # ContextAssembly and the recap on every scene.
+    "mongodb_append_story_ledger_entry": ["story", "CanonKeeper"],
+    "mongodb_list_story_ledger_entries": ["*"],
+    # =========================================================================
+    # MONGODB OPERATIONS - Arc Recaps (CF-12)
+    # =========================================================================
+    # The RecapAgent writes the per-story arc recap; reads stay open.
+    "mongodb_save_arc_recap": ["RecapAgent", "CanonKeeper"],
+    "mongodb_get_arc_recap": ["*"],
+    # =========================================================================
     # QDRANT OPERATIONS - Vectors (DL-10)
     # =========================================================================
     "qdrant_upsert": ["Indexer"],
     "qdrant_upsert_batch": ["Indexer"],
     "qdrant_search": ["*"],
-    "qdrant_delete": ["Indexer"],
+    "qdrant_delete": ["Indexer", "CanonKeeper"],
     "qdrant_delete_by_filter": ["Indexer"],
     "qdrant_get_collection_info": ["*"],
     # =========================================================================
@@ -283,6 +357,14 @@ AUTHORITY_MATRIX = {
     "mongodb_remove_combat_participant": ["Resolver", "CanonKeeper"],
     "mongodb_add_combat_log_entry": ["Resolver", "CanonKeeper"],
     "mongodb_set_combat_outcome": ["Resolver", "CanonKeeper"],
+    # Session combat tracker (CF-9) — ephemeral table state; only the
+    # human-GM surface's CombatAgent mutates it. Reads stay open.
+    "mongodb_combat_start": ["CombatAgent"],
+    "mongodb_combat_get": ["*"],
+    "mongodb_combat_update_combatant": ["CombatAgent"],
+    "mongodb_combat_set_initiative": ["CombatAgent"],
+    "mongodb_combat_next_round": ["CombatAgent"],
+    "mongodb_combat_end": ["CombatAgent"],
     # =========================================================================
     # MONGODB OPERATIONS - Resolutions (DL-24)
     # =========================================================================
@@ -371,6 +453,7 @@ AUTHORITY_MATRIX = {
     "mongodb_create_conversation": ["NPCVoice", "Narrator"],
     "mongodb_get_conversation": ["*"],
     "mongodb_append_conversation_turn": ["NPCVoice", "Narrator"],
+    "mongodb_trim_conversation_turns": ["NPCVoice"],
     "mongodb_update_conversation": ["NPCVoice"],
     "mongodb_list_conversations": ["*"],
     # =========================================================================
@@ -389,6 +472,29 @@ AUTHORITY_MATRIX = {
     # Image-generation settings (Task 10) — global UI tunables, local/admin.
     "mongodb_get_image_generation_settings": ["*"],
     "mongodb_update_image_generation_settings": ["ImageRouter", "CanonKeeper"],
+    # =========================================================================
+    # MONGODB OPERATIONS - World clock (CF-11 Advance World Time)
+    # =========================================================================
+    # Reads stay open. Moving story time is the write: at runtime the GM-table
+    # agent calls it over MCP; "CanonKeeper" is listed because the wiring audit
+    # attributes static call_tool invocations from gm_table.py to it.
+    "mongodb_get_world_clock": ["*"],
+    "mongodb_list_due_deadlines": ["*"],
+    "mongodb_advance_world_clock": ["GmTableAgent", "CanonKeeper"],
+    "mongodb_upsert_world_deadline": ["GmTableAgent", "CanonKeeper"],
+    "mongodb_record_offscreen_summary": ["GmTableAgent", "CanonKeeper"],
+    # Player share links + shared artifacts (CF-14) — only ShareAgent reads or
+    # writes them over MCP; the public /share/* routes go through ShareAgent
+    # exclusively. "CanonKeeper" is listed because the wiring audit attributes
+    # static call_tool invocations from player_share.py to it.
+    "mongodb_create_player_share": ["ShareAgent", "CanonKeeper"],
+    "mongodb_get_player_share_by_token": ["ShareAgent", "CanonKeeper"],
+    "mongodb_get_player_share_for_story": ["ShareAgent", "CanonKeeper"],
+    "mongodb_revoke_player_share": ["ShareAgent", "CanonKeeper"],
+    "mongodb_create_shared_artifact": ["ShareAgent", "CanonKeeper"],
+    "mongodb_get_shared_artifact": ["ShareAgent", "CanonKeeper"],
+    "mongodb_list_shared_artifacts": ["ShareAgent", "CanonKeeper"],
+    "mongodb_set_shared_artifact_published": ["ShareAgent", "CanonKeeper"],
 }
 
 

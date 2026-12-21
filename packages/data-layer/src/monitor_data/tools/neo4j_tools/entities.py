@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from monitor_data.db.neo4j import get_neo4j_client
+from monitor_data.schemas.base import EntityType
 from monitor_data.schemas.entities import (
     BatchError,
     EntityCreate,
@@ -23,6 +24,8 @@ from monitor_data.schemas.entity_subtypes import (
     coerce_group_subtype,
     coerce_place_subtype,
 )
+from monitor_data.schemas.relationships import RelationshipType
+from monitor_data.tenancy import assert_entity_write, assert_universe_write
 from monitor_data.tools.neo4j_tools._helpers import verify_node_exists
 
 # =============================================================================
@@ -46,6 +49,9 @@ def neo4j_create_entity(params: EntityCreate) -> EntityResponse:
     Raises:
         ValueError: If universe_id doesn't exist, archetype_id is invalid, or validation fails
     """
+    # Fail closed before touching the graph: with an acting owner bound, the
+    # universe must be theirs (no-op in local mode, scripts and workers).
+    assert_universe_write(params.universe_id, resource="entity_create")
     client = get_neo4j_client()
 
     # Verify universe exists
@@ -124,8 +130,10 @@ def neo4j_create_entity(params: EntityCreate) -> EntityResponse:
     else:
         entity_props["state_tags"] = []
 
-    # Build creation query
-    extra_labels_str = "".join(extra_labels)
+    # Build creation query. The kind label comes first: parties, agendas, story
+    # lookups and the memory entity check all match on it.
+    kind_label = ":EntityArchetype" if params.is_archetype else ":EntityInstance"
+    extra_labels_str = kind_label + "".join(extra_labels)
     create_query = f"""
     MATCH (u:Universe {{id: $universe_id}})
     CREATE (e:Entity{extra_labels_str} $entity_props)
@@ -238,13 +246,18 @@ def neo4j_list_entities(filters: EntityFilter) -> EntityListResponse:
     """
     client = get_neo4j_client()
 
-    # Build WHERE clause
-    where_clauses = []
+    # Build WHERE clause. Templates saved before they lost their :Entity label
+    # lack the fields EntityResponse requires, and one of them broke the whole list.
+    where_clauses = ["NOT e:EntityTemplate"]
     params: dict[str, Any] = {}
 
     if filters.universe_id:
         where_clauses.append("e.universe_id = $universe_id")
         params["universe_id"] = str(filters.universe_id)
+    if filters.universe_ids is not None:
+        # Empty allowlist matches nothing — never an unscoped fallback (D4).
+        where_clauses.append("e.universe_id IN $universe_ids")
+        params["universe_ids"] = [str(u) for u in filters.universe_ids]
 
     if filters.entity_type:
         where_clauses.append("e.entity_type = $entity_type")
@@ -361,6 +374,7 @@ def neo4j_update_entity(entity_id: UUID, params: EntityUpdate) -> EntityResponse
     Raises:
         ValueError: If entity doesn't exist or verification fails
     """
+    assert_entity_write(entity_id, resource="entity_update")
     client = get_neo4j_client()
 
     # Verify entity exists
@@ -399,16 +413,6 @@ def neo4j_update_entity(entity_id: UUID, params: EntityUpdate) -> EntityResponse
     if confidence is not None:
         set_clauses.append("e.confidence = $confidence")
         update_params["confidence"] = confidence
-
-    # Optional backwards-compatible state-tag updates
-    state_tags_update = getattr(params, "state_tags_update", None)
-    if state_tags_update:
-        if state_tags_update.add:
-            set_clauses.append("e.state_tags = apoc.coll.toSet(e.state_tags + $add_tags)")
-            update_params["add_tags"] = state_tags_update.add
-        if state_tags_update.remove:
-            set_clauses.append("e.state_tags = [x IN e.state_tags WHERE NOT x IN $remove_tags]")
-            update_params["remove_tags"] = state_tags_update.remove
 
     if not set_clauses:
         existing = neo4j_get_entity(entity_id)  # Reuse getter logic which now includes fixes
@@ -466,6 +470,7 @@ def neo4j_delete_entity(entity_id: UUID, force: bool = False) -> dict[str, Any]:
     Raises:
         ValueError: If entity doesn't exist or has dependent data (when force=False)
     """
+    assert_entity_write(entity_id, resource="entity_delete")
     client = get_neo4j_client()
 
     # Verify entity exists
@@ -521,6 +526,7 @@ def neo4j_set_state_tags(entity_id: UUID, params: StateTagsUpdate) -> EntityResp
     Raises:
         ValueError: If entity doesn't exist or is an archetype
     """
+    assert_entity_write(entity_id, resource="entity_state_tags")
     client = get_neo4j_client()
 
     # Verify entity exists and is an instance
@@ -608,6 +614,7 @@ def neo4j_tick_agendas(universe_id: str) -> list[str]:
     This is a stub for v1.0 readiness; real logic will involve LLM agent ticking.
     For now, it just returns an empty list to satisfy the interface.
     """
+    assert_universe_write(universe_id, resource="agenda")
     return []
 
 
@@ -658,7 +665,7 @@ def neo4j_save_entity_as_template(entity_id: UUID, template_name: str) -> dict[s
 
     # Create the template node
     create_query = """
-    CREATE (t:EntityTemplate:Entity {
+    CREATE (t:EntityTemplate {
         id: $template_id,
         name: $template_name,
         entity_type: $entity_type,
@@ -724,6 +731,9 @@ def neo4j_link_to_archetype(entity_id: UUID, archetype_id: UUID) -> dict[str, An
     Raises:
         ValueError: If either entity doesn't exist.
     """
+    # The instance being linked must belong to the acting owner; archetypes
+    # are shared reference nodes.
+    assert_entity_write(entity_id, resource="entity_archetype_link")
     client = get_neo4j_client()
 
     # Verify both entities exist
@@ -797,6 +807,9 @@ def neo4j_create_character_relationship(
     Raises:
         ValueError: If either character doesn't exist.
     """
+    # Both endpoints must belong to the acting owner (all-or-nothing).
+    assert_entity_write(from_id, resource="character_relationship")
+    assert_entity_write(to_id, resource="character_relationship")
     client = get_neo4j_client()
     props = properties or {}
 
@@ -835,14 +848,18 @@ def neo4j_create_character_relationship(
     if rel_type not in safe_types:
         raise ValueError(f"Invalid relationship type: {rel_type}. Must be one of: {', '.join(sorted(safe_types))}")
 
-    create_query = """
-    MATCH (a:Entity {id: $from_id})
-    MATCH (b:Entity {id: $to_id})
-    CREATE (a)-[r:RELATIONSHIP {rel_type: $rel_type, properties: $props}]->(b)
+    # The edge label must be a RelationshipType: the relationship readers parse
+    # it, and one unknown label fails the whole list. Finer types (ALLY_OF, …)
+    # keep their name in ``rel_type``. Neo4j cannot store a map, hence the JSON.
+    edge = rel_type if rel_type in RelationshipType.__members__ else RelationshipType.RELATED_TO.value
+    create_query = f"""
+    MATCH (a:Entity {{id: $from_id}})
+    MATCH (b:Entity {{id: $to_id}})
+    CREATE (a)-[r:{edge} {{rel_type: $rel_type, properties: $props, category: 'social'}}]->(b)
     RETURN type(r) AS rel_type, a.id AS from_id, b.id AS to_id
     """
     client.execute_write(
-        create_query, {"from_id": str(from_id), "to_id": str(to_id), "rel_type": rel_type, "props": props}
+        create_query, {"from_id": str(from_id), "to_id": str(to_id), "rel_type": rel_type, "props": json.dumps(props)}
     )
 
     return {
@@ -865,7 +882,7 @@ def neo4j_save_template(entity_id: str, template_name: str) -> str:
 
     q = """
     MATCH (e:Entity {id: $entity_id})
-    CREATE (t:EntityTemplate:Entity {
+    CREATE (t:EntityTemplate {
         id: $new_id,
         name: $template_name,
         properties: e.properties
@@ -906,7 +923,7 @@ def neo4j_batch_create_entities(
         try:
             entity = neo4j_create_entity(params)
             created.append(entity)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: falls back to `BatchError(` on failure (in neo4j_batch_create_entities)
             batch_err = BatchError(
                 index=i,
                 entity_id=getattr(params, "id", None),
@@ -956,7 +973,7 @@ def neo4j_batch_update_entities(
         try:
             entity = neo4j_update_entity(entity_id, params)
             updated.append(entity)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: falls back to `BatchError(` on failure (in neo4j_batch_update_entities)
             batch_err = BatchError(
                 index=i,
                 entity_id=entity_id,
@@ -1007,7 +1024,8 @@ def neo4j_batch_delete_entities(
     for i, entity_id in enumerate(entity_ids):
         try:
             result = neo4j_delete_entity(entity_id, force=force)
-            if result.get("status") == "deleted":
+            # neo4j_delete_entity returns {"deleted": True, ...}; there is no "status" key.
+            if result.get("deleted"):
                 deleted.append(str(entity_id))
             else:
                 errors.append(
@@ -1018,7 +1036,7 @@ def neo4j_batch_delete_entities(
                         "code": result.get("code", "DELETE_FAILED"),
                     }
                 )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: records error in diagnostic/batch response (in neo4j_batch_delete_entities)
             errors.append(
                 {
                     "index": i,
@@ -1037,3 +1055,56 @@ def neo4j_batch_delete_entities(
         "failed": len(errors),
         "errors": errors,
     }
+
+
+def neo4j_list_archetypes(universe_id: UUID) -> list[dict[str, Any]]:
+    """
+    List all archetype entities in a universe.
+
+    Authority: Any agent (read-only)
+    Use Case: DL-2, M-13
+    """
+    resp = neo4j_list_entities(
+        EntityFilter(
+            universe_id=universe_id,
+            is_archetype=True,
+            limit=200,
+        )
+    )
+    return [e.model_dump(mode="json") for e in resp.entities]
+
+
+def neo4j_search_entities(
+    universe_id: UUID,
+    query: str,
+    entity_type: str | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Search entities in a universe by name or description substring.
+
+    Authority: Any agent (read-only)
+    Use Case: DL-2, M-13
+    """
+    is_arch = True if entity_type == "archetype" else None
+    etype = None
+    if entity_type and entity_type != "archetype":
+        try:
+            etype = EntityType(entity_type)
+        except ValueError:
+            etype = None
+
+    resp = neo4j_list_entities(
+        EntityFilter(
+            universe_id=universe_id,
+            entity_type=etype,
+            is_archetype=is_arch,
+            limit=200,
+        )
+    )
+    q_lower = query.strip().lower()
+    matches = [
+        e.model_dump(mode="json")
+        for e in resp.entities
+        if not q_lower or q_lower in e.name.lower() or q_lower in (e.description or "").lower()
+    ]
+    return matches

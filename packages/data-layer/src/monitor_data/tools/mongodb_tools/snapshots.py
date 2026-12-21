@@ -26,6 +26,7 @@ from monitor_data.schemas.world_snapshots import (
     WorldSnapshotResponse,
 )
 from monitor_data.tools.neo4j_tools.core import neo4j_get_universe_state
+from monitor_data.tenancy import acting_owner, assert_universe_write
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ def mongodb_create_world_snapshot(params: WorldSnapshotCreate) -> WorldSnapshotR
     """
     Capture the current state of a Universe from Neo4j and save it to MongoDB.
     """
+    assert_universe_write(params.universe_id, resource="world_snapshot")
     client = get_mongodb_client()
     collection = client.get_collection("world_snapshots")
 
@@ -124,6 +126,10 @@ def mongodb_list_world_snapshots(filters: WorldSnapshotFilter) -> WorldSnapshotL
 
 def mongodb_delete_world_snapshot(snapshot_id: UUID) -> bool:
     """Delete a snapshot."""
+    if acting_owner() is not None:
+        _existing = get_mongodb_client().get_collection("world_snapshots").find_one({"snapshot_id": str(snapshot_id)})
+        if _existing is not None:
+            assert_universe_write(_existing.get("universe_id"), resource="world_snapshot")
     client = get_mongodb_client()
     collection = client.get_collection("world_snapshots")
 
@@ -168,6 +174,9 @@ def mongodb_restore_world_snapshot(snapshot_id: UUID) -> dict[str, Any]:
     doc = collection.find_one({"snapshot_id": str(snapshot_id)})
     if not doc:
         raise ValueError(f"Snapshot {snapshot_id} not found")
+    # Ownership gate: the snapshot's universe must belong to the acting owner
+    # (a snapshot naming no universe fails closed when an owner is bound).
+    assert_universe_write(doc.get("universe_id"), resource="world_snapshot")
 
     universe_id = UUID(doc["universe_id"])
     entities = doc.get("entities", [])
@@ -212,7 +221,7 @@ def mongodb_restore_world_snapshot(snapshot_id: UUID) -> dict[str, Any]:
             )
             mongodb_create_proposed_change(proposal)
             proposals_created += 1
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in mongodb_restore_world_snapshot)
             logger.warning("Failed to create entity proposal for %s: %s", entity_data.get("name"), exc)
             errors.append(f"entity:{entity_data.get('name', 'unknown')}:{exc}")
 
@@ -241,7 +250,7 @@ def mongodb_restore_world_snapshot(snapshot_id: UUID) -> dict[str, Any]:
             )
             mongodb_create_proposed_change(proposal)
             proposals_created += 1
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in mongodb_restore_world_snapshot)
             logger.warning("Failed to create fact proposal: %s", exc)
             errors.append(f"fact:{fact_data.get('id', 'unknown')}:{exc}")
 
@@ -271,7 +280,7 @@ def mongodb_restore_world_snapshot(snapshot_id: UUID) -> dict[str, Any]:
             )
             mongodb_create_proposed_change(proposal)
             proposals_created += 1
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in mongodb_restore_world_snapshot)
             logger.warning("Failed to create relationship proposal: %s", exc)
             errors.append(f"relationship:{rel_data.get('from_id', 'unknown')}:{exc}")
 

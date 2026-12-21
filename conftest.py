@@ -32,6 +32,13 @@ _INTEGRATION_MODE = bool(os.getenv("RUN_INTEGRATION") or os.getenv("RUN_E2E"))
 #    import monitor_data and materialize the Settings singleton)
 # ---------------------------------------------------------------------------
 _HERMETIC_ENV = {
+    # Never read the developer's .env / .env.tokens: values this dict doesn't
+    # pin (MONITOR_AUTH_DISABLED, STORAGE_BACKEND, extra API keys...) would
+    # otherwise leak in through pydantic-settings and load_dotenv().
+    "MONITOR_SKIP_DOTENV": "1",
+    # litellm calls load_dotenv() on import unless it runs in PRODUCTION mode
+    # (that load is the only thing LITELLM_MODE changes).
+    "LITELLM_MODE": "PRODUCTION",
     # LLM providers — fake keys so no client can authenticate anywhere, and
     # unroutable base URLs so even socket-block escapes (e.g. litellm's aiodns
     # path) can't reach a real provider
@@ -54,12 +61,15 @@ _HERMETIC_ENV = {
     "MINIO_ENDPOINT": "127.0.0.1:1",
     "MINIO_ACCESS_KEY": "test-access",
     "MINIO_SECRET_KEY": "test-secret",
-    "OPENSEARCH_URI": "http://127.0.0.1:1",
     "REDIS_URL": "redis://127.0.0.1:1/0",
     "REDIS_ENABLED": "false",
     # Keep unit tests off optional services
     "NLP_ENABLED": "false",
     "LOGFIRE_SEND_TO_LOGFIRE": "false",
+    # Signup defaults to invite-only in production (UX-2); unit tests that
+    # create accounts exercise the open mode, and invite-mode tests set
+    # MONITOR_SIGNUP_MODE=invite explicitly.
+    "MONITOR_SIGNUP_MODE": "open",
     # Bound the sync→async DB bridge tightly so stalls surface as errors well
     # before the per-test timeout kills the whole process
     "DB_SYNC_TIMEOUT": "15",
@@ -95,3 +105,18 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 def pytest_runtest_teardown(item: pytest.Item) -> None:
     # Leave the process usable for whatever runs after the suite.
     enable_socket()
+
+
+# ---------------------------------------------------------------------------
+# 3. Tenancy isolation. The acting owner is a ContextVar (monitor_data.tenancy)
+#    that the UI binds per request. A test that binds it on the main thread
+#    would otherwise leave it set for every later test in the same worker, and
+#    the write tools would start asserting ownership against a database.
+# ---------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _reset_acting_owner():
+    from monitor_data.tenancy import set_owner_id
+
+    set_owner_id(None)
+    yield
+    set_owner_id(None)

@@ -31,11 +31,14 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID
 
+from monitor_data.tenancy import acting_owner
 from monitor_data.schemas.agent_responses import (
     CanonKeeperDecision,
     CanonKeeperVerdict,
 )
 from monitor_data.schemas.base import ProposalStatus
+from monitor_data.schemas.book_graph import BookTree
+from monitor_data.tools.neo4j_tools.book_tree import neo4j_delete_book_tree, neo4j_merge_book_tree
 from monitor_data.tools.neo4j_tools.mechanics import (
     neo4j_create_ability_system,
     neo4j_create_condition,
@@ -46,6 +49,7 @@ from pydantic import BaseModel
 
 from monitor_agents.base import BaseAgent
 from monitor_agents.canonkeeper.canonkeeper_support import gate_entity_proposals
+from monitor_agents.canonkeeper.transition_rules import TransitionViolation
 from monitor_agents.commit_dispatcher import CommitDispatcherMixin
 from monitor_agents.canonkeeper.canonkeeper import (
     CanonKeeperReasoningModule,
@@ -185,12 +189,19 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
     _COMMIT_ORDER = {
         "create_axiom": 0,
         "create_entity_archetype": 1,
+        "entity": 1,
+        "character": 1,
+        "location": 1,
         "create_lore_fact": 2,
         "create_random_table": 3,
         "create_tone_profile": 3,
         "create_character_profile": 4,
         "create_generation_template": 5,
+        "create_agenda": 5,
         "entity_relationship": 6,
+        "spatial_topology": 6,
+        # Pack plot threads resolve entity names and need a story — last.
+        "create_plot_thread": 8,
     }
 
     # ------------------------------------------------------------------
@@ -474,7 +485,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                 new_fact=new_fact,
             )
             return result
-        except Exception:  # pragma: no cover — fallback path
+        except Exception:  # pragma: no cover — fallback path  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in verify_fact)
             logger.warning(
                 "Contradiction detection failed, using heuristic fallback",
                 exc_info=True,
@@ -584,7 +595,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                 await self._commit_to_neo4j(verdict, proposal)
             elif verdict.decision == CanonKeeperDecision.REJECTED:
                 await self._record_visual_identity_rejection(proposal, verdict)
-            await self._record_verdict(scene_id, verdict)
+            await self._record_verdict(scene_id, verdict, proposal)
 
         if not proposals:
             return verdicts
@@ -608,7 +619,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                 await self._record_visual_identity_rejection(proposal, verdict)
 
             # Record verdict in MongoDB for audit trail
-            await self._record_verdict(scene_id, verdict)
+            await self._record_verdict(scene_id, verdict, proposal)
 
         return verdicts
 
@@ -662,7 +673,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
         if contradiction_check and universe_id is not None:
             try:
                 rejected_ids = await self._batch_contradiction_check(ordered, universe_id)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in bulk_commit_proposals)
                 logger.warning("Batched contradiction check failed (committing anyway): %s", exc)
                 await RoleplayErrorRecorder.record(
                     source=RoleplayErrorSource.CANONKEEPER,
@@ -671,6 +682,25 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                     fatal=False,
                     universe_id=universe_id,
                 )
+
+        # G-9 Phase 1 — implication-level contradiction check. Flag-only: the
+        # flags are logged, never acted on. Off by default while the
+        # false-positive rate is measured (scripts/eval_canonkeeper_depth.py).
+        from monitor_data.config import settings
+
+        if universe_id is not None and settings.canonkeeper_implication_check_enabled:
+            try:
+                statements = [text for _, text in self._proposal_statements(ordered)]
+                implication_flags = await self.implication_conflict_flags(universe_id, statements)
+            except Exception as exc:  # noqa: BLE001  # reason: an advisory check must never block a commit (in bulk_commit_proposals)
+                logger.warning("Implication contradiction check failed (committing anyway): %s", exc)
+            else:
+                for flag in implication_flags:
+                    logger.info(
+                        "Implication contradiction flag (advisory, not a rejection): %s — %s",
+                        flag["statement"],
+                        flag["explanation"],
+                    )
 
         committed = 0
         rejected = 0
@@ -696,7 +726,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                     {"$set": {"status": "committed"}},
                 )
                 committed += 1
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: collects per-item errors in batch response (in bulk_commit_proposals)
                 errors.append(f"{pid}: {exc}")
 
         logger.info(
@@ -713,6 +743,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
         *,
         ingestion_job_id: UUID,
         source_ids: list[UUID] | None = None,
+        story_id: UUID | None = None,
     ) -> dict[str, Any]:
         """Mark analyzed proposals as pending human review for one ingest.
 
@@ -745,21 +776,29 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
             if not pid:
                 errors.append("proposal missing proposal_id")
                 continue
+            set_fields: dict[str, Any] = {
+                "status": ProposalStatus.PENDING.value,
+                "source": source_key,
+                "meta.batch_id": str(ingestion_job_id),
+                "meta.requires_review": True,
+                "meta.enqueued_at": datetime.now(UTC),
+            }
+            orig_source = str(proposal.get("source") or "")
+            if proposal.get("pack_id"):
+                set_fields["pack_id"] = str(proposal["pack_id"])
+            elif orig_source.startswith("knowledge_pack:"):
+                set_fields["pack_id"] = orig_source.split(":", 1)[1]
+            if source_ids:
+                set_fields["meta.source_ids"] = [str(sid) for sid in source_ids]
+            if story_id is not None:
+                set_fields["story_id"] = str(story_id)
             try:
                 proposals_coll.update_one(
                     {"proposal_id": pid},
-                    {
-                        "$set": {
-                            "status": ProposalStatus.PENDING.value,
-                            "source": source_key,
-                            "meta.batch_id": str(ingestion_job_id),
-                            "meta.requires_review": True,
-                            "meta.enqueued_at": datetime.now(UTC),
-                        }
-                    },
+                    {"$set": set_fields},
                 )
                 enqueued += 1
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: collects per-item errors in batch response (in bulk_enqueue_proposals)
                 errors.append(f"{pid}: {exc}")
 
         logger.info(
@@ -783,26 +822,12 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
         has no prior canon to contradict — e.g. the first ingest into a fresh
         universe.
         """
-        facts = await self._fetch_canon_facts(universe_id)
-        axioms = await self._fetch_canon_axioms(universe_id)
-        context_lines = [f"Axiom: {a.get('statement')}" for a in axioms if a.get("statement")]
-        context_lines += [f"Fact: {f.get('statement')}" for f in facts if f.get("statement")]
+        context_lines = await self._canon_context_lines(universe_id)
         context = "\n".join(context_lines)
         if not context:
             return {}
 
-        candidates: list[tuple[str, str]] = []
-        for p in proposals:
-            content = p.get("content", {})
-            if isinstance(content, str):
-                try:
-                    content = json.loads(content)
-                except json.JSONDecodeError:
-                    content = {}
-            text = content.get("statement") or p.get("summary")
-            pid = str(p.get("proposal_id") or "")
-            if text and pid:
-                candidates.append((pid, text))
+        candidates = self._proposal_statements(proposals)
         if not candidates:
             return {}
 
@@ -820,6 +845,268 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                 if 0 <= ci < len(chunk):
                     rejected[chunk[ci][0]] = explanation
         return rejected
+
+    async def _canon_context_lines(self, universe_id: UUID) -> list[str]:
+        """Assemble the canon context lines (axioms first, then facts)."""
+        facts = await self._fetch_canon_facts(universe_id)
+        axioms = await self._fetch_canon_axioms(universe_id)
+        lines = [f"Axiom: {a.get('statement')}" for a in axioms if a.get("statement")]
+        lines += [f"Fact: {f.get('statement')}" for f in facts if f.get("statement")]
+        return lines
+
+    async def _canon_snapshot(self, universe_id: UUID) -> tuple[list[dict[str, Any]], list[Any], list[str]]:
+        """The canon of a universe: its facts, its axioms and its entity names.
+
+        Fetched once per check so the focused-context builder has everything
+        it needs to decide what bears on a candidate.
+        """
+        facts = await self._fetch_canon_facts(universe_id)
+        axioms = await self._fetch_canon_axioms(universe_id)
+        # The names are only needed to narrow a context; an empty canon has
+        # nothing to narrow.
+        entity_names = (
+            await self._fetch_entity_names(universe_id) if (facts or axioms) else []
+        )
+        return facts, axioms, entity_names
+
+    async def _fetch_entity_names(self, universe_id: UUID) -> list[str]:
+        """The names of the entities in a universe (for name matching)."""
+        try:
+            raw = await self.call_tool(
+                "neo4j_list_entities",
+                {"filters": {"universe_id": str(universe_id), "limit": 200}},
+            )
+            if isinstance(raw, str):
+                raw = json.loads(raw)
+            if isinstance(raw, dict):
+                raw = raw.get("entities") or []
+            if not isinstance(raw, list):
+                return []
+            names: list[str] = []
+            for entity in raw:
+                if isinstance(entity, dict) and entity.get("name"):
+                    names.append(str(entity["name"]))
+            return names
+        except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _fetch_entity_names)
+            logger.warning("Could not fetch entity names for universe %s: %s", universe_id, e)
+            return []
+
+    async def direct_contradiction_flags(
+        self,
+        universe_id: UUID,
+        statements: list[str],
+    ) -> list[dict[str, Any]]:
+        """Flag statements that *directly* contradict a universe's canon (G08).
+
+        The direct check is the one that can gate canon: it fires when the
+        candidate denies a canon fact outright. This method runs it one
+        candidate at a time — the shape the per-class measurement
+        (``scripts/eval_canonkeeper_recall.py``) found to be the reliable
+        one: 100% on direct negations and status antonyms, 83% on timeline
+        violations.
+
+        The context is the whole canon by default. Narrowing it to the
+        canon that bears on each candidate is available
+        (``CANONKEEPER_FOCUSED_CONTEXT``) but costs a class of
+        contradictions, so it is off; see
+        ``docs/testing/canonkeeper_recall_measurement_2026-11-11.md``.
+
+        Advisory: the caller decides what to do with the flags. A failure
+        yields no flags, never a hard error.
+
+        Args:
+            universe_id: Universe whose canon facts/axioms form the context.
+            statements: Candidate statements to check.
+
+        Returns:
+            One dict per flagged statement: ``statement``, ``explanation``,
+            ``contradiction_type``, ``severity``, ``flag_kind``.
+        """
+        from monitor_data.config import settings
+        from monitor_data.schemas.contradiction import ContradictionSeverity, ContradictionType
+
+        from monitor_agents.canonkeeper.context import build_focused_context
+        from monitor_agents.canonkeeper.verification import ContradictionModule
+
+        candidates = [s.strip() for s in statements if s and s.strip()]
+        if not candidates:
+            return []
+
+        whole_canon = "\n".join(await self._canon_context_lines(universe_id))
+        if not whole_canon:
+            return []
+
+        facts: list[dict[str, Any]] = []
+        axioms: list[Any] = []
+        entity_names: list[str] = []
+        if settings.canonkeeper_focused_context:
+            facts, axioms, entity_names = await self._canon_snapshot(universe_id)
+
+        module = ContradictionModule()
+        flags: list[dict[str, Any]] = []
+        for statement in candidates:
+            context = (
+                build_focused_context(statement, facts, axioms, entity_names)
+                if settings.canonkeeper_focused_context
+                else whole_canon
+            )
+            if not context:
+                continue
+            try:
+                result = await asyncio.to_thread(module.forward, context=context, new_fact=statement)
+            except Exception as exc:  # noqa: BLE001  # reason: a failed check degrades to no flag, never a hard failure (in direct_contradiction_flags)
+                logger.warning("Direct contradiction check failed (candidate skipped): %s", exc)
+                continue
+            if not result.get("has_contradiction"):
+                continue
+            flags.append(
+                {
+                    "statement": statement,
+                    "explanation": str(result.get("explanation") or ""),
+                    "implications": "",
+                    "contradiction_type": ContradictionType.SEMANTIC_OPPOSITE.value,
+                    "severity": ContradictionSeverity.HIGH.value,
+                    "flag_kind": "direct_contradiction",
+                }
+            )
+        return flags
+
+    @staticmethod
+    def _proposal_statements(proposals: list[dict[str, Any]]) -> list[tuple[str, str]]:
+        """Extract the ``(proposal_id, statement)`` pairs from proposal dicts."""
+        candidates: list[tuple[str, str]] = []
+        for p in proposals:
+            content = p.get("content", {})
+            if isinstance(content, str):
+                try:
+                    content = json.loads(content)
+                except json.JSONDecodeError:
+                    content = {}
+            text = content.get("statement") or p.get("summary")
+            pid = str(p.get("proposal_id") or "")
+            if text and pid:
+                candidates.append((pid, text))
+        return candidates
+
+    async def implication_conflict_flags(
+        self,
+        universe_id: UUID,
+        statements: list[str],
+    ) -> list[dict[str, Any]]:
+        """
+        Flag statements that IMPLICITLY conflict with a universe's canon (G-9 Phase 1).
+
+        One level deeper than the direct check: the conflict is only visible
+        through a chain of reasoning (the canon implies something the statement
+        denies). Advisory — the caller decides what to do with the flags;
+        nothing here rejects a proposal, and the severity is HIGH at most
+        (see ``GAP_REMEDIATION_PLAN.md`` §G-9).
+
+        The *shape* of the check is configurable (G08 phase 2). The batched
+        form asks the model to hold fifteen candidates and a whole canon in
+        its head at once; the per-candidate form asks it about one statement
+        with only the canon that bears on it. Both are measured by
+        ``scripts/eval_canonkeeper_recall.py`` against the per-class corpus.
+
+        Args:
+            universe_id: Universe whose canon facts/axioms form the context.
+            statements: Candidate statements to check.
+
+        Returns:
+            One dict per flagged statement: ``statement``, ``explanation``,
+            ``implications``, ``contradiction_type``, ``severity``.
+        """
+        from monitor_data.config import settings
+        from monitor_data.schemas.contradiction import ContradictionSeverity, ContradictionType
+        from monitor_agents.canonkeeper.verification import ImplicationContradictionModule
+
+        candidates = [s.strip() for s in statements if s and s.strip()]
+        if not candidates:
+            return []
+
+        per_candidate = settings.canonkeeper_per_candidate_checks
+        focused = settings.canonkeeper_focused_context
+
+        context_lines = await self._canon_context_lines(universe_id)
+        if not context_lines:
+            return []
+        context = "\n".join(context_lines)
+
+        facts: list[dict[str, Any]] = []
+        axioms: list[Any] = []
+        entity_names: list[str] = []
+        if per_candidate and focused:
+            facts, axioms, entity_names = await self._canon_snapshot(universe_id)
+
+        module = ImplicationContradictionModule()
+        chunk_size = settings.canonkeeper_implication_chunk_size
+        flags: list[dict[str, Any]] = []
+
+        if per_candidate:
+            from monitor_agents.canonkeeper.context import build_focused_context
+
+            for statement in candidates:
+                scoped = build_focused_context(statement, facts, axioms, entity_names) if focused else context
+                if not scoped:
+                    continue
+                try:
+                    flagged = await asyncio.to_thread(module.forward, context=scoped, new_facts=f"1. {statement}")
+                except Exception as exc:  # noqa: BLE001  # reason: a failed check degrades to no flag, never a hard failure (in implication_conflict_flags)
+                    logger.warning("Implication contradiction check failed (candidate skipped): %s", exc)
+                    continue
+                for one_based_idx, detail in flagged.items():
+                    if one_based_idx != 1:
+                        continue
+                    flags.append(
+                        {
+                            "statement": statement,
+                            "explanation": detail.get("explanation", ""),
+                            "implications": detail.get("implications", ""),
+                            "contradiction_type": ContradictionType.IMPLICATION_CONFLICT.value,
+                            "severity": ContradictionSeverity.HIGH.value,
+                            "flag_kind": "implication_contradiction",
+                        }
+                    )
+            return flags
+
+        for start in range(0, len(candidates), chunk_size):
+            chunk = candidates[start : start + chunk_size]
+            numbered = "\n".join(f"{i + 1}. {text}" for i, text in enumerate(chunk))
+            try:
+                flagged = await asyncio.to_thread(module.forward, context=context, new_facts=numbered)
+            except Exception as exc:  # noqa: BLE001  # reason: a failed chunk degrades to no flags, never a hard failure (in implication_conflict_flags)
+                logger.warning("Implication contradiction check failed (chunk skipped): %s", exc)
+                continue
+            for one_based_idx, detail in flagged.items():
+                ci = one_based_idx - 1
+                if 0 <= ci < len(chunk):
+                    flags.append(
+                        {
+                            "statement": chunk[ci],
+                            "explanation": detail.get("explanation", ""),
+                            "implications": detail.get("implications", ""),
+                            "contradiction_type": ContradictionType.IMPLICATION_CONFLICT.value,
+                            "severity": ContradictionSeverity.HIGH.value,
+                            "flag_kind": "implication_contradiction",
+                        }
+                    )
+        return flags
+
+    async def import_world_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        universe_id: UUID,
+        listing_id: str,
+    ) -> dict[str, Any]:
+        """Commit a marketplace world payload into a new universe (MP-11).
+
+        Authority: CanonKeeper only. Imported canon is committed directly
+        (marketplace plan D4); see ``canonkeeper.world_import``.
+        """
+        from monitor_agents.canonkeeper.world_import import import_world_payload
+
+        return await import_world_payload(self, payload, universe_id=universe_id, listing_id=listing_id)
 
     async def apply_pack_to_universe(
         self,
@@ -933,7 +1220,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                     {"$set": {"status": "committed"}},
                 )
                 committed += 1
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: collects per-item errors in batch response (in apply_pack_to_universe)
                 errors.append(str(exc))
 
         # Step 5: Write mechanic reference nodes when game_system_data exists
@@ -966,7 +1253,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                         system_id=system_id,
                         mechanic_type=rm.mechanic_type.value,
                     )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in apply_pack_to_universe)
                 logger.warning("Failed to write mechanic nodes: %s", exc)
                 errors.append(f"mechanic_nodes: {exc}")
                 await RoleplayErrorRecorder.record(
@@ -1012,6 +1299,8 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
 
         # Fetch ACCEPTED proposals (set by the review UI)
         proposals = list(proposals_coll.find({"source": source_key, "status": "accepted"}))
+        if not proposals:
+            proposals = list(proposals_coll.find({"pack_id": str(pack_id), "status": "accepted"}))
 
         if not proposals:
             return {"committed": 0, "errors": []}
@@ -1045,7 +1334,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                     {"$set": {"status": "committed"}},
                 )
                 committed += 1
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: collects per-item errors in batch response (in commit_accepted)
                 errors.append(str(exc))
 
         # Write mechanic reference nodes when game_system_data exists
@@ -1078,7 +1367,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                         system_id=system_id,
                         mechanic_type=rm.mechanic_type.value,
                     )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in commit_accepted)
                 logger.warning("Failed to write mechanic nodes: %s", exc)
                 errors.append(f"mechanic_nodes: {exc}")
                 await RoleplayErrorRecorder.record(
@@ -1122,6 +1411,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
             CanonKeeperDecision,
             CanonKeeperVerdict,
         )
+        from monitor_data.schemas.knowledge_packs import KnowledgePackStatus as KPS
 
         mongodb = get_mongodb_client()
         proposals_coll = mongodb.get_collection("proposed_changes")
@@ -1161,8 +1451,55 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                     {"$set": {"status": "committed"}},
                 )
                 committed += 1
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: collects per-item errors in batch response (in commit_accepted_for_job)
                 errors.append(str(exc))
+
+        pack_id_val = (job_doc or {}).get("pack_id") or (proposals[0].get("pack_id") if proposals else None)
+        if pack_id_val:
+            pack_doc = mongodb.get_collection("knowledge_packs").find_one({"pack_id": str(pack_id_val)})
+            if pack_doc and pack_doc.get("game_system_data"):
+                from monitor_data.schemas.knowledge_packs import EmbeddedGameSystem
+
+                try:
+                    gs = EmbeddedGameSystem(**pack_doc["game_system_data"])
+                    system_id = gs.name or "unknown_system"
+                    for ability in gs.tiered_abilities or []:
+                        neo4j_create_ability_system(
+                            name=ability.name,
+                            system_id=system_id,
+                            parent_category=ability.parent_category,
+                        )
+                    for track in gs.tracks or []:
+                        neo4j_create_track(
+                            name=track.name,
+                            system_id=system_id,
+                            track_type=track.track_type,
+                        )
+                    for condition in gs.conditions or []:
+                        neo4j_create_condition(
+                            name=condition.name,
+                            system_id=system_id,
+                        )
+                    for rm in gs.resolution_mechanics or []:
+                        neo4j_create_resolution_mechanic(
+                            name=rm.dice_formula,
+                            system_id=system_id,
+                            mechanic_type=rm.mechanic_type.value,
+                        )
+                except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in commit_accepted_for_job)
+                    logger.warning("Failed to write mechanic nodes: %s", exc)
+                    errors.append(f"mechanic_nodes: {exc}")
+                    await RoleplayErrorRecorder.record(
+                        source=RoleplayErrorSource.CANONKEEPER,
+                        category=RoleplayErrorCategory.CANONKEEPER_WRITE_FAILED,
+                        message=str(exc),
+                        fatal=False,
+                        universe_id=_safe_uuid(pack_doc.get("universe_id")) if pack_doc else None,
+                    )
+            mongodb.get_collection("knowledge_packs").update_one(
+                {"pack_id": str(pack_id_val)},
+                {"$set": {"status": KPS.APPLIED.value}},
+            )
 
         return {"committed": committed, "errors": errors}
 
@@ -1229,7 +1566,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                         }
                     },
                 )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in end_scene)
             logger.warning("CanonKeeper.end_scene: fact write failed (non-fatal): %s", exc)
             await RoleplayErrorRecorder.record(
                 source=RoleplayErrorSource.CANONKEEPER,
@@ -1247,6 +1584,14 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
             "actor_id": str(actor_id) if actor_id else None,
             "ended_at": datetime.now(UTC).isoformat(),
         }
+
+    async def record_book_structure(self, tree: BookTree, source_id: UUID) -> int:
+        """Store a book's structure under its Source (I-17). It's a record of the file, not canon."""
+        return await asyncio.to_thread(neo4j_merge_book_tree, tree, source_id)
+
+    async def delete_book_structure(self, doc_id: str) -> None:
+        """Remove a book's stored structure, which never touches canon (I-17)."""
+        await asyncio.to_thread(neo4j_delete_book_tree, doc_id)
 
     async def create_story(
         self,
@@ -1394,7 +1739,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                 },
             )
             logger.info(f"Replaced fact {old_fact_id} with {new_fact_id} (scene: {scene_id}, reason: {reason})")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in replace_fact)
             logger.warning(f"Failed to tombstone old fact {old_fact_id}: {e}")
             await RoleplayErrorRecorder.record(
                 source=RoleplayErrorSource.CANONKEEPER,
@@ -1470,7 +1815,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
             )
             # If we get a result back (not None and not empty), the story exists
             return raw is not None and raw != {}
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in story_exists)
             logger.error(f"Error checking if story {story_id} exists: {e}")
             return False
 
@@ -1625,6 +1970,139 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
     # Private evaluation pipeline
     # ------------------------------------------------------------------
 
+    async def _check_state_transition_rules(
+        self,
+        proposal: dict[str, Any],
+    ) -> TransitionViolation | None:
+        """
+        Run the deterministic state-transition rules against a proposal (G-9 Phase 2).
+
+        Pure Python, no LLM — these catch mechanical impossibilities (a dead
+        entity that acts). Only ``state_change`` proposals carry tags, so
+        everything else short-circuits. A failed tag lookup yields no
+        violation rather than an error: the rules are advisory.
+
+        Returns:
+            The violation found, or None.
+        """
+        from monitor_agents.canonkeeper.transition_rules import check_state_transition
+
+        if proposal.get("change_type") != "state_change":
+            return None
+
+        content = proposal.get("content") or {}
+        if isinstance(content, str):
+            try:
+                content = json.loads(content)
+            except json.JSONDecodeError:
+                return None
+        if not isinstance(content, dict):
+            return None
+
+        props = content.get("state_params") or content.get("payload") or content
+        if not isinstance(props, dict):
+            return None
+        state = _normalise_state_tag_update(props)
+        entity_id = state.get("entity_id")
+        add_tags = state.get("add_tags") or []
+        remove_tags = state.get("remove_tags") or []
+        if not entity_id or (not add_tags and not remove_tags):
+            return None
+
+        try:
+            raw = await self.call_tool("neo4j_get_state_tags", {"entity_id": str(entity_id)})
+        except Exception as exc:  # noqa: BLE001  # reason: an advisory rule lookup must never break evaluation (in _check_state_transition_rules)
+            logger.warning("State-tag lookup failed (skipping transition rules): %s", exc)
+            return None
+
+        current_tags: list[str] = []
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except json.JSONDecodeError:
+                raw = []
+        if isinstance(raw, dict):
+            raw = raw.get("state_tags") or []
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str):
+                    current_tags.append(item)
+                elif isinstance(item, dict):
+                    tag = item.get("tag") or item.get("value") or item.get("name")
+                    if tag:
+                        current_tags.append(str(tag))
+        override_reason = content.get("override_reason") or props.get("override_reason")
+        return check_state_transition(
+            current_tags=current_tags,
+            add_tags=add_tags,
+            remove_tags=remove_tags,
+            override_reason=override_reason,
+        )
+
+    async def _flag_proposal_for_review(
+        self,
+        proposal: dict[str, Any],
+        violation: TransitionViolation,
+    ) -> None:
+        """
+        Stamp the advisory review flag on a proposal (G-9 Phase 2).
+
+        Writes through the MCP tool (CanonKeeper is the only writer) and mirrors
+        the flag onto the proposal dict the caller holds, so the verdict record
+        can carry it too. Never changes the proposal's status — the flag is
+        advisory until Phase 3.
+        """
+        proposal_id = str(proposal.get("proposal_id") or "")
+        if not proposal_id:
+            return
+        try:
+            await self.call_tool(
+                "mongodb_flag_proposal_review",
+                {
+                    "proposal_id": proposal_id,
+                    "needs_review": True,
+                    "reason": violation.reason,
+                    "source": f"transition_rule:{violation.rule}",
+                },
+            )
+        except Exception as exc:  # noqa: BLE001  # reason: a failed flag write must never break evaluation (in _flag_proposal_for_review)
+            logger.warning("Could not stamp the review flag on proposal %s: %s", proposal_id, exc)
+            return
+        proposal["needs_review"] = True
+        proposal["review_reason"] = violation.reason
+        proposal["review_source"] = f"transition_rule:{violation.rule}"
+
+    def _transition_violation_verdict(
+        self,
+        proposal: dict[str, Any],
+        violation: TransitionViolation,
+    ) -> CanonKeeperVerdict | None:
+        """
+        Build the REJECTED verdict for a deterministic transition violation (G-9 Phase 3).
+
+        Returns None when rejection is disabled — the caller then flags the
+        proposal for a human instead (Phase 2 behaviour). Rejection is opt-in
+        (``CANONKEEPER_REJECT_TRANSITION_VIOLATIONS``): the rules are
+        deterministic, but the tag vocabulary reaching them is game-system- and
+        GM-driven, so the false-positive rate has to be measured before it can
+        block anything.
+        """
+        from monitor_data.config import settings
+
+        if not settings.canonkeeper_reject_transition_violations:
+            return None
+        return CanonKeeperVerdict(
+            proposal_id=str(proposal.get("proposal_id") or "unknown"),
+            decision=CanonKeeperDecision.REJECTED,
+            reasoning=(
+                f"Impossible state transition ({violation.rule}): {violation.reason} "
+                "A proposal may carry an explicit override_reason to legalise the transition."
+            ),
+            canon_node_type=proposal.get("change_type", "unknown"),
+            canon_properties={},
+            decided_at=datetime.now(UTC),
+        )
+
     async def _evaluate_single(
         self,
         proposal: dict[str, Any],
@@ -1651,6 +2129,17 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                 canon_properties={},
                 decided_at=datetime.now(UTC),
             )
+
+        # Phase 1.6 — deterministic state-transition rules (G-9 Phase 2/3).
+        # Pure Python, no LLM. Advisory by default: the proposal is flagged for
+        # a human. With CANONKEEPER_REJECT_TRANSITION_VIOLATIONS on, a
+        # deterministic violation is rejected outright (Phase 3) — off until
+        # its false-positive rate has been measured.
+        transition_violation = await self._check_state_transition_rules(proposal)
+        if transition_violation is not None:
+            rejection = self._transition_violation_verdict(proposal, transition_violation)
+            if rejection is not None:
+                return rejection
 
         # Phase 1.5 — contradiction detection (Temporal & Contradiction Gap)
         # Check if this proposal contradicts existing canon before proceeding
@@ -1714,6 +2203,13 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
             ],
             max_tokens=1024,
         )
+
+        # Phase 3.5 — stamp the deterministic transition violation for a human.
+        # (In rejection mode the proposal never reached this point.)
+        if transition_violation is not None:
+            await self._flag_proposal_for_review(proposal, transition_violation)
+            verdict.reasoning = f"{verdict.reasoning}\n\n[FLAGGED FOR REVIEW] {transition_violation.reason}"
+
         return verdict
 
     # _commit_to_neo4j(), _audit_commit(), _AUDIT_SUBJECT, and
@@ -2112,6 +2608,121 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
             verdict.canon_properties if hasattr(verdict, "canon_properties") else None,
         )
 
+    async def apply_knowledge_correction(
+        self, content: dict[str, Any], *, memory_already_absent: bool = False,
+    ) -> None:
+        """Apply a reviewed character-knowledge correction through MCP tools."""
+        correction = content.get("knowledge_correction") or {}
+        participants = content.get("participants") or []
+        if len(participants) != 1 or not content.get("universe_id"):
+            raise ValueError("A knowledge correction must identify one character and universe")
+        entity_id = str(UUID(str(participants[0])))
+        universe_id = str(UUID(str(content["universe_id"])))
+        entity = self._parse_tool_result(await self.call_tool("neo4j_get_entity", {"entity_id": entity_id}))
+        if not entity or str(entity.get("universe_id")) != universe_id:
+            raise ValueError("The character is no longer available in this universe")
+        item_id = str(UUID(str(correction.get("item_id"))))
+        kind = correction.get("item_kind")
+        action = correction.get("action")
+        original_statement = correction.get("original_statement")
+        if original_statement is None and action == "retract":
+            original_statement = content.get("statement")
+        if action == "retract" and not str(original_statement or "").strip():
+            raise ValueError("The original statement is required for a retraction")
+        if action == "correct" and not str(original_statement or "").strip():
+            raise ValueError("The original statement is missing; restage this correction for review")
+
+        def check_statement(current: Any) -> None:
+            if original_statement is None:
+                return  # Older staged challenges did not retain the original text.
+            acceptable = {str(original_statement)}
+            if action == "correct":
+                acceptable.add(str(content.get("statement") or ""))  # Safe retry after an applied write.
+            if str(current or "") not in acceptable:
+                raise ValueError("The attribution changed after this challenge was staged; review it again")
+
+        if action not in ("retract", "correct") or kind not in ("fact", "memory", "proposal"):
+            raise ValueError("This kind of knowledge correction is not supported")
+
+        if kind == "proposal":
+            target = self._parse_tool_result(await self.call_tool("mongodb_get_proposed_change", {"proposal_id": item_id}))
+            target_content = target.get("content") or {}
+            if (target.get("status") != "pending" or target.get("change_type") != "fact"
+                    or str(target_content.get("universe_id")) != universe_id
+                    or entity_id not in {str(value) for value in (target_content.get("participants") or [])}):
+                raise ValueError("The pending proposal no longer belongs to this character and universe")
+            check_statement(target_content.get("statement"))
+            patch: dict[str, Any]
+            if action == "retract":
+                props = dict(target_content.get("properties") or {})
+                excluded = {str(value) for value in (props.get("knowledge_excluded") or [])}
+                excluded.add(entity_id)
+                props["knowledge_excluded"] = sorted(excluded)
+                patch = {"properties": props}
+            else:
+                patch = {"statement": str(content.get("statement") or "").strip()}
+                if not patch["statement"]:
+                    raise ValueError("A corrected statement is required")
+            result = await self.call_tool("mongodb_edit_proposed_change", {
+                "proposal_id": item_id, "content_patch": patch,
+                "reason": str(correction.get("reason") or "Reviewed knowledge correction"),
+            })
+            self._check_tool_error(result, "mongodb_edit_proposed_change")
+            return
+
+        if kind == "fact":
+            raw = await self.call_tool("neo4j_get_fact", {"fact_id": item_id})
+            fact = self._parse_tool_result(raw)
+            if not fact or str(fact.get("universe_id")) != universe_id:
+                raise ValueError("The fact is no longer available in this universe")
+            check_statement(fact.get("statement"))
+            updates: dict[str, Any]
+            if action == "retract":
+                props = dict(fact.get("properties") or {})
+                excluded = {str(value) for value in (props.get("knowledge_excluded") or [])}
+                excluded.add(entity_id)
+                props["knowledge_excluded"] = sorted(excluded)
+                updates = {"properties": props}
+            else:
+                statement = str(content.get("statement") or "").strip()
+                if not statement:
+                    raise ValueError("A corrected statement is required")
+                updates = {"statement": statement}
+            result = await self.call_tool("neo4j_update_fact", {"fact_id": item_id, "params": updates})
+            self._check_tool_error(result, "neo4j_update_fact")
+            return
+
+        memory: dict[str, Any] = {}
+        if not (action == "retract" and memory_already_absent):
+            raw = await self.call_tool("mongodb_get_memory", {"memory_id": item_id})
+            memory = self._parse_tool_result(raw)
+            if not memory or str(memory.get("universe_id")) != universe_id or str(memory.get("entity_id")) != entity_id:
+                raise ValueError("The memory no longer belongs to this character")
+            check_statement(memory.get("text"))
+        if action == "retract":
+            result = await self.call_tool("qdrant_delete", {"params": {"collection": "memories", "id": item_id}})
+            self._check_tool_error(result, "qdrant_delete")
+            if not self._parse_tool_result(result).get("success"):
+                raise ValueError("The memory vector could not be removed")
+            if not memory_already_absent:
+                result = await self.call_tool("mongodb_delete_memory", {"memory_id": item_id})
+                if result is not True:
+                    raise ValueError("The memory could not be removed")
+        else:
+            statement = str(content.get("statement") or "").strip()
+            if not statement:
+                raise ValueError("A corrected statement is required")
+            params = {"memory_id": item_id, "universe_id": universe_id, "entity_id": entity_id,
+                      "text": statement, "scene_id": memory.get("scene_id"),
+                      "importance": memory.get("importance", 0.5),
+                      "metadata": {"story_id": (memory.get("metadata") or {}).get("story_id")}}
+            result = await self.call_tool("qdrant_embed_memory", {"params": params})
+            self._check_tool_error(result, "qdrant_embed_memory")
+            if not self._parse_tool_result(result).get("success"):
+                raise ValueError("The corrected memory could not be indexed")
+            result = await self.call_tool("mongodb_update_memory", {"memory_id": item_id, "params": {"text": statement}})
+            self._check_tool_error(result, "mongodb_update_memory")
+
     async def _commit_entity_relationship(
         self,
         proposals_coll: Any,
@@ -2275,7 +2886,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
         data = self._parse_tool_result(result)
         for entity in data.get("entities", []):
             if (entity.get("name") or "").strip().lower() == target:
-                return entity["id"]
+                return str(entity["id"])
         return None
 
     def _store_runtime_ref_on_proposal(
@@ -2430,6 +3041,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                     "trigger_tags": trigger_tags,
                     "category": payload.get("category") or "narrative",
                     "pack_id": self._extract_pack_id_from_source(proposal),
+                    "owner_id": acting_owner(),
                     "is_builtin": False,
                     "example_output": payload.get("example_output"),
                 }
@@ -2678,6 +3290,8 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
     ) -> None:
         """Shared logic for fact/event/lore_fact branches."""
         payload = proposal.get("payload", {}) or proposal.get("content", {}) or {}
+        if payload.get("knowledge_correction"):
+            raise ValueError("Knowledge corrections cannot yet be committed safely")
         # Coerce the LLM-supplied fact_type to a valid FactType enum value.
         # Extraction sometimes emits free-form types (e.g. 'lore', 'rule',
         # 'description') that neo4j_create_fact rejects, silently dropping facts.
@@ -2713,6 +3327,11 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                     "authority": "source",
                     "source_ids": source_id_strs,
                     "time_ref": payload.get("time_ref") or proposal.get("time_ref"),
+                    # Who-knows-what (Phase 4 Task 8): the witness record and
+                    # the proposal's properties must reach the Fact node —
+                    # they are what the NPC fact filter reads back.
+                    "witnesses": payload.get("witnesses") or proposal.get("witnesses") or [],
+                    "properties": payload.get("properties"),
                 }
             },
         )
@@ -2728,8 +3347,18 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
         ):
             raise RuntimeError(f"{tool_name} failed: {result_text}")
 
-    async def _record_verdict(self, scene_id: UUID, verdict: CanonKeeperVerdict) -> None:
-        """Persist verdict to MongoDB for audit trail."""
+    async def _record_verdict(
+        self,
+        scene_id: UUID,
+        verdict: CanonKeeperVerdict,
+        proposal: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist verdict to MongoDB for audit trail.
+
+        ``proposal`` is optional. When given, its advisory review flag (G-9
+        Phase 2) is copied onto the verdict record, so the audit trail shows
+        that a proposal was flagged for review — not only that it was decided.
+        """
         await self.call_tool(
             "mongodb_record_verdict",
             {
@@ -2738,6 +3367,8 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                 "decision": verdict.decision.value,
                 "reasoning": verdict.reasoning,
                 "decided_at": verdict.decided_at.isoformat(),
+                "needs_review": bool(proposal.get("needs_review")) if proposal else False,
+                "review_reason": proposal.get("review_reason") if proposal else None,
             },
         )
 
@@ -2789,7 +3420,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
             if isinstance(raw, list):
                 return raw
             return []
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _fetch_canon_facts)
             logger.error(f"Error fetching canon facts: {e}")
             return []
 
@@ -2805,7 +3436,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
             if isinstance(raw, list):
                 return raw
             return []
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _fetch_canon_axioms)
             logger.error(f"Error fetching canon axioms: {e}")
             return []
 
@@ -2920,7 +3551,7 @@ class CanonKeeper(CommitDispatcherMixin, BaseAgent):
                 return res
 
             return None
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in _check_contradiction)
             # Silent failure risk addressed: Log with stack trace
             logger.error(f"Error checking contradictions for proposal {proposal_id}: {e}\n{traceback.format_exc()}")
             # Don't block the proposal on contradiction check errors

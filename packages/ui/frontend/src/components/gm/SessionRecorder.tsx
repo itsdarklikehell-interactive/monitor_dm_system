@@ -1,11 +1,14 @@
 "use client";
 
+import { AudioTranscriptPanel } from "@/components/gm/AudioTranscriptPanel";
+
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   AlertTriangle,
+  Archive,
   BookOpen,
   Bot,
   CircleDot,
@@ -15,9 +18,11 @@ import {
   Loader2,
   MapPin,
   Mic,
+  Pencil,
   Plus,
   Send,
   ShieldCheck,
+  Trash2,
   User,
   Users,
 } from "lucide-react";
@@ -45,9 +50,13 @@ import { CanonReviewPanel } from "@/components/canon/CanonReviewPanel";
 export function SessionRecorder({
   universeId,
   universeLabel,
+  onActiveStoryChange,
+  onActiveSessionChange,
 }: {
   universeId: string;
   universeLabel?: string | null;
+  onActiveStoryChange?: (storyId: string | null) => void;
+  onActiveSessionChange?: (sessionId: string | null) => void;
 }) {
   const qc = useQueryClient();
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -65,7 +74,15 @@ export function SessionRecorder({
   const [entryInsights, setEntryInsights] = useState<
     Array<{ messageText: string; insight: CaptureInsight }>
   >([]);
+  // G03 (CF-1 amendment) — mid-session strike/edit of captured entries.
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editText, setEditText] = useState("");
+  const [showStruck, setShowStruck] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
+  // UX-5 — the per-entry insight fetch is cancellable while in flight.
+  const [analyzing, setAnalyzing] = useState(false);
+  const insightsAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => insightsAbortRef.current?.abort(), []);
 
   const { data: allSessions = [], isLoading: sessionsLoading } = useQuery({
     queryKey: ["sessions"],
@@ -87,6 +104,15 @@ export function SessionRecorder({
   }, [recordings, activeId]);
 
   const active = recordings.find((r) => r.id === activeId) ?? null;
+
+  useEffect(() => {
+    onActiveStoryChange?.(active?.story_id ?? null);
+  }, [active?.story_id, onActiveStoryChange]);
+
+  // The page-level wrap-up (stepper) needs the active recording's id.
+  useEffect(() => {
+    onActiveSessionChange?.(activeId);
+  }, [activeId, onActiveSessionChange]);
 
   const { data: messages = [] } = useQuery({
     queryKey: ["chat", activeId, "messages"],
@@ -163,15 +189,37 @@ export function SessionRecorder({
             });
         }
 
-        // P1.2 — per-entry capture insights. Same advisory contract: a
-        // failed analysis renders nothing and must never break logging.
+        // P1.2/CF-1 — per-entry capture insights and story-scoped draft
+        // proposals. Same advisory contract: a failed analysis renders nothing
+        // and must never break logging. Cancellable while in flight.
+        insightsAbortRef.current?.abort();
+        const insightCtrl = new AbortController();
+        insightsAbortRef.current = insightCtrl;
+        setAnalyzing(true);
         gmApi
-          .captureInsights(universeId, text)
+          .captureInsights(universeId, text, {
+            session_id: activeId,
+            entry_id: optimistic.id,
+            story_id: active?.story_id ?? null,
+            scene_id: active?.scene_id ?? null,
+            signal: insightCtrl.signal,
+          })
           .then((insight) => {
+            if (insightCtrl.signal.aborted) return;
             setEntryInsights((prev) => [...prev, { messageText: text, insight }]);
+            if ((insight.proposal_ids ?? []).length > 0) {
+              qc.invalidateQueries({ queryKey: ["canon-queue"] });
+              qc.invalidateQueries({ queryKey: ["canon-review"] });
+            }
           })
           .catch(() => {
             // advisory only — ignore
+          })
+          .finally(() => {
+            if (insightsAbortRef.current === insightCtrl) {
+              insightsAbortRef.current = null;
+              setAnalyzing(false);
+            }
           });
       })
       .catch((err: unknown) => {
@@ -180,8 +228,78 @@ export function SessionRecorder({
       .finally(() => setWaiting(false));
   };
 
+  // G03 — strike/edit of captured entries. All three corrections invalidate
+  // the transcript plus the canon queues (striking retracts this entry's
+  // pending proposals; the undo puts them back).
+  const invalidateEntryQueries = () => {
+    void qc.invalidateQueries({ queryKey: ["chat", activeId, "messages"] });
+    void qc.invalidateQueries({ queryKey: ["canon-queue"] });
+    void qc.invalidateQueries({ queryKey: ["canon-review"] });
+  };
+
+  const cancelInsights = () => {
+    insightsAbortRef.current?.abort();
+    insightsAbortRef.current = null;
+    setAnalyzing(false);
+  };
+
+  const startEdit = (m: Message) => {
+    setEditingId(m.id);
+    setEditText(m.content);
+    setFailure(null);
+  };
+
+  const cancelEdit = () => {
+    setEditingId(null);
+    setEditText("");
+  };
+
+  const saveEdit = async () => {
+    if (!editingId || !editText.trim()) return;
+    const text = editText.trim();
+    try {
+      await gmApi.updateSessionEntry(editingId, {
+        universe_id: universeId,
+        text,
+        story_id: active?.story_id ?? null,
+        scene_id: active?.scene_id ?? null,
+      });
+      cancelEdit();
+      invalidateEntryQueries();
+    } catch (err: unknown) {
+      setFailure(err instanceof Error ? err.message : "Edit failed");
+    }
+  };
+
+  const strikeEntry = async (id: string) => {
+    try {
+      await gmApi.strikeSessionEntry(id);
+      invalidateEntryQueries();
+    } catch (err: unknown) {
+      setFailure(err instanceof Error ? err.message : "Strike failed");
+    }
+  };
+
+  const restoreEntry = async (id: string) => {
+    try {
+      await gmApi.restoreSessionEntry(id);
+      invalidateEntryQueries();
+    } catch (err: unknown) {
+      setFailure(err instanceof Error ? err.message : "Restore failed");
+    }
+  };
+
+  const visibleMessages = messages.filter((m) => !m.struck);
+  const struckMessages = messages.filter((m) => m.struck);
+
   return (
     <div className="flex flex-col h-full overflow-hidden">
+      {active && activeId && (
+        <div className="px-4 py-3 border-b border-white/5 flex-shrink-0">
+          <AudioTranscriptPanel universeId={universeId} sessionId={activeId}
+            storyId={active.story_id} sceneId={active.scene_id} />
+        </div>
+      )}
       {/* Toolbar */}
       <div className="flex items-center gap-2 px-4 py-2 border-b border-white/5 flex-shrink-0">
         <Mic className="w-3.5 h-3.5 text-red-400" />
@@ -195,12 +313,29 @@ export function SessionRecorder({
           disabled={recordings.length === 0}
         >
           {recordings.length === 0 && <option value="">No recordings yet</option>}
-          {recordings.map((r) => (
-            <option key={r.id} value={r.id}>
-              {r.title} · {formatRelativeTime(r.updated_at)}
-              {r.wrapped_up_at ? " · wrapped up" : ""}
-            </option>
-          ))}
+          {recordings.some((r) => !r.archived) && (
+            <optgroup label="Active">
+              {recordings
+                .filter((r) => !r.archived)
+                .map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.title} · {formatRelativeTime(r.updated_at)}
+                    {r.wrapped_up_at ? " · wrapped up" : ""}
+                  </option>
+                ))}
+            </optgroup>
+          )}
+          {recordings.some((r) => r.archived) && (
+            <optgroup label="Archived">
+              {recordings
+                .filter((r) => r.archived)
+                .map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.title} · {formatRelativeTime(r.updated_at)}
+                  </option>
+                ))}
+            </optgroup>
+          )}
         </select>
         <div className="flex-1" />
         <button
@@ -233,6 +368,20 @@ export function SessionRecorder({
               <Flag className="w-3 h-3" />
               Wrap up session
             </button>
+            {active.wrapped_up_at && !active.archived && (
+              <button
+                onClick={() => {
+                  void chatApi.patchSession(active.id, { archived: true }).then(() => {
+                    qc.invalidateQueries({ queryKey: ["sessions"] });
+                  });
+                }}
+                className="btn-ghost text-xs py-1 px-2.5 border border-white/10"
+                title="Archive this wrapped-up recording — archived recordings stay out of the active list (P3.3)"
+              >
+                <Archive className="w-3 h-3" />
+                Archive
+              </button>
+            )}
           </>
         )}
       </div>
@@ -261,8 +410,9 @@ export function SessionRecorder({
         <>
           {/* Transcript */}
           <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2.5">
-            {messages.map((m) => {
+            {visibleMessages.map((m) => {
               const isGM = m.role === "gm";
+              const isEditing = editingId === m.id;
               const liveAlert = entryAlerts.find((a) => a.messageText === m.content)?.alert;
               const insight = entryInsights.find((i) => i.messageText === m.content)?.insight;
               const hasInsight =
@@ -270,9 +420,10 @@ export function SessionRecorder({
                 (insight.participants.length > 0 ||
                   insight.locations.length > 0 ||
                   insight.candidate_facts.length > 0 ||
-                  insight.advances_thread !== "");
+                  insight.advances_thread !== "" ||
+                  (insight.proposal_ids ?? []).length > 0);
               return (
-                <div key={m.id} className="space-y-1.5">
+                <div key={m.id} data-gm-entry className="space-y-1.5">
                   <motion.div
                     initial={{ opacity: 0, y: 4 }}
                     animate={{ opacity: 1, y: 0 }}
@@ -291,13 +442,79 @@ export function SessionRecorder({
                     >
                       {isGM ? <Bot className="w-3 h-3" /> : <User className="w-3 h-3" />}
                       {isGM ? "Co-pilot" : "Logged"}
-                      <span className="font-normal text-slate-600 ml-auto">
-                        {formatRelativeTime(m.timestamp)}
-                      </span>
+                      {!isGM && (
+                        <span className="flex items-center gap-1 ml-auto">
+                          {!isEditing && (
+                            <>
+                              <button
+                                aria-label="Edit entry"
+                                onClick={() => startEdit(m)}
+                                className="p-0.5 rounded hover:bg-white/10 text-slate-500 hover:text-slate-200"
+                                title="Edit this entry"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                aria-label="Strike entry"
+                                onClick={() => strikeEntry(m.id)}
+                                className="p-0.5 rounded hover:bg-white/10 text-slate-500 hover:text-red-300"
+                                title="Strike this entry (kept in the struck list)"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </>
+                          )}
+                          <span className="font-normal text-slate-600">
+                            {formatRelativeTime(m.timestamp)}
+                          </span>
+                        </span>
+                      )}
+                      {isGM && (
+                        <span className="font-normal text-slate-600 ml-auto">
+                          {formatRelativeTime(m.timestamp)}
+                        </span>
+                      )}
                     </div>
-                    <div className="prose-bubble">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
-                    </div>
+                    {isEditing ? (
+                      <div className="space-y-1.5">
+                        <textarea
+                          value={editText}
+                          onChange={(e) => setEditText(e.target.value)}
+                          rows={3}
+                          aria-label="Edit entry text"
+                          className="w-full bg-transparent text-xs text-slate-200 border border-white/10 rounded-lg px-2 py-1.5 resize-none focus:outline-none"
+                        />
+                        <div className="flex justify-end gap-1.5">
+                          <button
+                            aria-label="Cancel edit"
+                            onClick={cancelEdit}
+                            className="text-[10px] py-0.5 px-2 rounded border border-white/10 text-slate-400 hover:text-slate-200"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            aria-label="Save entry edit"
+                            onClick={() => void saveEdit()}
+                            disabled={!editText.trim()}
+                            className={cn(
+                              "text-[10px] py-0.5 px-2 rounded border",
+                              editText.trim()
+                                ? "border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/10"
+                                : "border-white/8 text-slate-600 cursor-not-allowed",
+                            )}
+                          >
+                            Save
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="prose-bubble">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                        {m.edited_at && (
+                          <span className="block text-[9px] text-slate-600 mt-1">edited</span>
+                        )}
+                      </div>
+                    )}
                   </motion.div>
                   {liveAlert && (
                     <div
@@ -357,11 +574,53 @@ export function SessionRecorder({
                           </ul>
                         </details>
                       )}
+                      {(insight.proposal_ids ?? []).length > 0 && (
+                        <div className="text-[10px] text-emerald-300/80">
+                          {(insight.proposal_ids ?? []).length} draft proposal
+                          {(insight.proposal_ids ?? []).length === 1 ? "" : "s"} queued for canon review
+                        </div>
+                      )}
+                      {(insight.proposal_errors ?? []).length > 0 && (
+                        <div className="text-[10px] text-red-300/80">
+                          {(insight.proposal_errors ?? []).length} candidate fact
+                          {(insight.proposal_errors ?? []).length === 1 ? "" : "s"} could not be queued
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
               );
             })}
+            {struckMessages.length > 0 && (
+              <div data-testid="struck-audit" className="mt-2 pt-2 border-t border-white/5 space-y-1.5">
+                <button
+                  onClick={() => setShowStruck((v) => !v)}
+                  className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-slate-500 hover:text-slate-300"
+                >
+                  <Trash2 className="w-3 h-3" /> Struck entries ({struckMessages.length})
+                </button>
+                {showStruck &&
+                  struckMessages.map((m) => (
+                    <div
+                      key={m.id}
+                      className="rounded-xl border border-white/8 bg-white/2 px-3 py-2 text-xs space-y-1"
+                    >
+                      <p className="text-slate-500 line-through">{m.content}</p>
+                      <div className="flex items-center gap-2 text-[10px] text-slate-600">
+                        <span>struck {formatRelativeTime(m.struck_at ?? m.timestamp)}</span>
+                        <button
+                          aria-label="Restore entry"
+                          onClick={() => void restoreEntry(m.id)}
+                          className="ml-auto text-[10px] py-0.5 px-2 rounded border border-white/10 text-slate-400 hover:text-slate-200"
+                          title="Undo the strike — restores the entry and its retracted proposals"
+                        >
+                          Undo strike
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            )}
             {waiting && (
               <div className="flex items-center gap-2 text-[11px] text-slate-600 px-1">
                 <Loader2 className="w-3 h-3 animate-spin" /> co-pilot is reading…
@@ -404,6 +663,24 @@ export function SessionRecorder({
             </div>
           )}
 
+          {/* Insights loading + cancel (UX-5) */}
+          {analyzing && (
+            <div
+              data-testid="insights-loading"
+              className="px-4 pb-2 flex items-center gap-2 text-[10px] text-slate-500"
+            >
+              <Loader2 className="w-3 h-3 animate-spin" /> Analyzing entry…
+              <button
+                type="button"
+                onClick={cancelInsights}
+                aria-label="Cancel analysis"
+                className="rounded border border-white/10 px-2 py-0.5 text-slate-400 hover:text-slate-200"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
           {/* Log composer */}
           <div className="px-4 py-3 border-t border-white/5 flex-shrink-0">
             <div className="flex items-end gap-2 glass rounded-xl p-2.5">
@@ -440,7 +717,12 @@ export function SessionRecorder({
         <RecapModal sessionId={activeId} onClose={() => setShowRecap(false)} />
       )}
       {showWrapUp && activeId && (
-        <WrapUpModal sessionId={activeId} onClose={() => setShowWrapUp(false)} />
+        <WrapUpModal
+          sessionId={activeId}
+          universeId={universeId}
+          storyId={active?.story_id ?? null}
+          onClose={() => setShowWrapUp(false)}
+        />
       )}
     </div>
   );

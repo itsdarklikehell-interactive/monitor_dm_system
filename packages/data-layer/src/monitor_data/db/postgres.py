@@ -26,10 +26,16 @@ Schema is created automatically on first connect (idempotent DDL).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
+import weakref
 from typing import Any
+from uuid import UUID
 
 import asyncpg
+import structlog
+from cryptography.fernet import Fernet, InvalidToken
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -38,6 +44,8 @@ from tenacity import (
 )
 
 from monitor_data.config import settings
+
+log = structlog.get_logger()
 
 # ---------------------------------------------------------------------------
 # Retry policy
@@ -55,10 +63,106 @@ _DB_RETRY: dict[str, Any] = {
 }
 
 # ---------------------------------------------------------------------------
+# Provider API-key encryption at rest (multi-tenancy)
+# ---------------------------------------------------------------------------
+#
+# ``llm_providers.api_key`` is encrypted with Fernet whenever
+# ``MONITOR_PROVIDER_KEY_ENCRYPTION_KEY`` holds a url-safe base64 32-byte key
+# (generate one with ``python -c "from cryptography.fernet import Fernet;
+# print(Fernet.generate_key().decode())"``). When the variable is unset, keys
+# stay plaintext so a local install keeps working; exactly one warning is
+# logged per process (at app startup or first use).
+#
+# Reads tolerate legacy plaintext rows: a value that does not decrypt is
+# returned unchanged, so enabling the key does not break existing rows before
+# ``scripts/migrate_encrypt_provider_keys.py`` rewrites them.
+
+PROVIDER_KEY_ENV = "MONITOR_PROVIDER_KEY_ENCRYPTION_KEY"
+
+_fernet_cache: Fernet | None = None
+_fernet_cache_key: str | None = None
+_plaintext_warning_emitted = False
+
+
+def provider_key_encryption_enabled() -> bool:
+    """True when ``MONITOR_PROVIDER_KEY_ENCRYPTION_KEY`` is configured."""
+    return bool(os.environ.get(PROVIDER_KEY_ENV, "").strip())
+
+
+def _provider_fernet() -> Fernet | None:
+    """The Fernet for provider keys, or None in plaintext mode (one warning)."""
+    global _fernet_cache, _fernet_cache_key, _plaintext_warning_emitted
+    raw = os.environ.get(PROVIDER_KEY_ENV, "").strip()
+    if not raw:
+        if not _plaintext_warning_emitted:
+            _plaintext_warning_emitted = True
+            log.warning(
+                "provider_api_keys_unencrypted",
+                detail=(
+                    f"{PROVIDER_KEY_ENV} is unset; llm_providers.api_key is stored "
+                    "as plaintext. Set it to encrypt keys at rest."
+                ),
+            )
+        return None
+    if _fernet_cache is not None and _fernet_cache_key == raw:
+        return _fernet_cache
+    _fernet_cache = Fernet(raw.encode("ascii"))
+    _fernet_cache_key = raw
+    return _fernet_cache
+
+
+def encrypt_provider_api_key(value: str) -> str:
+    """Encrypt a provider API key for storage (no-op without the env key).
+
+    Idempotent: an already-encrypted value is returned unchanged. Never
+    logs or returns anything derived from ``value`` except the ciphertext.
+    """
+    if not value:
+        return value
+    fernet = _provider_fernet()
+    if fernet is None:
+        return value
+    try:
+        fernet.decrypt(value.encode("utf-8"))
+        return value  # already encrypted with this key
+    except (InvalidToken, ValueError, TypeError):
+        pass
+    return fernet.encrypt(value.encode("utf-8")).decode("utf-8")
+
+
+def decrypt_provider_api_key(value: str) -> str:
+    """Decrypt a stored provider API key (plaintext pass-through when needed).
+
+    Without the env key, or when the stored value is a legacy plaintext row
+    that does not decrypt, the value is returned unchanged. The ciphertext is
+    never logged.
+    """
+    if not value:
+        return value
+    fernet = _provider_fernet()
+    if fernet is None:
+        return value
+    try:
+        return fernet.decrypt(value.encode("utf-8")).decode("utf-8")
+    except (InvalidToken, ValueError, TypeError):
+        return value
+
+
+def ensure_provider_key_crypto_ready() -> bool:
+    """Startup hook: log the one plaintext warning. True when encryption is on."""
+    _provider_fernet()
+    return provider_key_encryption_enabled()
+
+
+# ---------------------------------------------------------------------------
 # DDL — all tables created once on first connect (fully idempotent)
 # ---------------------------------------------------------------------------
 
 _SCHEMA_SQL = """
+-- Serialize idempotent bootstrap DDL across concurrent pools/processes to
+-- prevent AccessExclusiveLock deadlocks when multiple loops connect at once.
+SELECT pg_advisory_xact_lock(7283945102938471);
+
 -- ──────────────────────────────────────────────────────────────────────────
 -- 1. Generic app-wide key/value store
 -- ──────────────────────────────────────────────────────────────────────────
@@ -225,8 +329,6 @@ CREATE TABLE IF NOT EXISTS world_db_bindings (
     minio_bucket        TEXT NOT NULL DEFAULT 'monitor',
     minio_prefix        TEXT NOT NULL DEFAULT '',
                         -- e.g. "forgotten-realms/" inside the bucket
-    -- OpenSearch (optional)
-    opensearch_index_prefix TEXT NOT NULL DEFAULT '',
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -302,6 +404,16 @@ ALTER TABLE llm_providers
 
 ALTER TABLE llm_providers
     ADD COLUMN IF NOT EXISTS latency_ms INTEGER;
+
+-- Vector length of an embedding model (role='embedding'), measured on the
+-- model itself. NULL until it has been measured.
+ALTER TABLE llm_providers
+    ADD COLUMN IF NOT EXISTS embedding_dimension INTEGER CHECK (embedding_dimension > 0);
+
+-- The embedding model registered for a chat model. NULL means the default
+-- row with role='embedding'.
+ALTER TABLE llm_providers
+    ADD COLUMN IF NOT EXISTS embedding_provider_id TEXT REFERENCES llm_providers(id) ON DELETE RESTRICT;
 
 -- 2026-07-22 centralization: pair auto-sync flag.
 ALTER TABLE model_pairs
@@ -403,7 +515,171 @@ CREATE TABLE IF NOT EXISTS character_equipment (
     notes               TEXT,
     PRIMARY KEY (character_sheet_id, item_id)
 );
+
+-- Migration bookkeeping must exist before the migration loop SELECTs from it
+-- (migration 1 also creates it with IF NOT EXISTS for pre-existing databases).
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version     INTEGER PRIMARY KEY,
+    checksum    TEXT NOT NULL,
+    applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
+
+
+_MIGRATIONS: tuple[tuple[int, str], ...] = (
+    (
+        1,
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version     INTEGER PRIMARY KEY,
+            checksum    TEXT NOT NULL,
+            applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+
+        CREATE TABLE IF NOT EXISTS users (
+            id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            email               TEXT NOT NULL,
+            email_normalized    TEXT NOT NULL UNIQUE,
+            username            TEXT NOT NULL,
+            username_normalized TEXT NOT NULL UNIQUE,
+            password_hash       TEXT NOT NULL,
+            display_name        TEXT NOT NULL DEFAULT '',
+            is_admin            BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            token_hash   TEXT PRIMARY KEY,
+            user_id      UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+            expires_at   TIMESTAMPTZ NOT NULL,
+            last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at);
+
+        CREATE TABLE IF NOT EXISTS api_tokens (
+            id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id      UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name         TEXT NOT NULL,
+            token_prefix TEXT NOT NULL,
+            token_hash   TEXT NOT NULL UNIQUE,
+            created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+            expires_at   TIMESTAMPTZ,
+            last_used_at TIMESTAMPTZ,
+            revoked_at   TIMESTAMPTZ
+        );
+        CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id);
+
+        CREATE TABLE IF NOT EXISTS multiverses (
+            id         TEXT PRIMARY KEY,
+            owner_id   UUID REFERENCES users(id) ON DELETE RESTRICT,
+            label      TEXT NOT NULL,
+            active     BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS idx_multiverses_owner ON multiverses(owner_id);
+
+        ALTER TABLE worlds ADD COLUMN IF NOT EXISTS owner_id UUID REFERENCES users(id) ON DELETE RESTRICT;
+        ALTER TABLE worlds ADD COLUMN IF NOT EXISTS multiverse_id TEXT;
+        CREATE INDEX IF NOT EXISTS idx_worlds_owner ON worlds(owner_id);
+
+        CREATE TABLE IF NOT EXISTS user_preferences_by_user (
+            user_id    UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            key        TEXT NOT NULL,
+            value      JSONB NOT NULL DEFAULT '{}',
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (user_id, key)
+        );
+        """,
+    ),
+    (
+        2,
+        """
+        -- OAuth (e.g. Google) linked accounts, banning, and verified emails.
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS banned_at TIMESTAMPTZ;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS banned_reason TEXT;
+
+        CREATE TABLE IF NOT EXISTS oauth_accounts (
+            id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id             UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            provider            TEXT NOT NULL,
+            provider_account_id TEXT NOT NULL,
+            email               TEXT NOT NULL DEFAULT '',
+            created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+            UNIQUE (provider, provider_account_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_oauth_accounts_user ON oauth_accounts(user_id);
+        """,
+    ),
+    (
+        3,
+        """
+        -- Multi-tenancy: per-user daily usage/quota and the per-user
+        -- Conversatory marker on the ownership registry.
+        CREATE TABLE IF NOT EXISTS user_usage_daily (
+            user_id    UUID        NOT NULL,
+            usage_day  DATE        NOT NULL,
+            tokens     BIGINT      NOT NULL DEFAULT 0,
+            calls      BIGINT      NOT NULL DEFAULT 0,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (user_id, usage_day)
+        );
+
+        CREATE TABLE IF NOT EXISTS user_usage_limits (
+            user_id         UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            -- NULL columns fall back to the MONITOR_DAILY_*_CAP env defaults;
+            -- exempt=TRUE disables caps for the user entirely.
+            daily_token_cap BIGINT,
+            daily_call_cap  BIGINT,
+            exempt          BOOLEAN     NOT NULL DEFAULT FALSE,
+            updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+
+        -- kind='conversatory' marks the hidden per-user universe that hosts
+        -- standalone roleplay characters (found via this registry, never by
+        -- name). 'world' is every ordinary universe.
+        ALTER TABLE worlds ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'world';
+        """,
+    ),
+    (
+        4,
+        """
+        -- Invite-only signup (UX-2): single-use, expiring invite tokens.
+        -- Only the SHA-256 hash of the raw token is stored; the raw value is
+        -- returned exactly once, when an admin creates the invite.
+        CREATE TABLE IF NOT EXISTS invites (
+            id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            token_hash  TEXT NOT NULL UNIQUE,
+            email       TEXT,
+            created_by  UUID REFERENCES users(id) ON DELETE SET NULL,
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+            expires_at  TIMESTAMPTZ NOT NULL,
+            used_by     UUID REFERENCES users(id) ON DELETE SET NULL,
+            used_at     TIMESTAMPTZ,
+            revoked_at  TIMESTAMPTZ
+        );
+        CREATE INDEX IF NOT EXISTS idx_invites_token ON invites(token_hash);
+
+        -- Password resets (UX-2): emailed or admin-issued single-use tokens,
+        -- <= 1h lifetime, stored hashed. Consuming one sets the password and
+        -- revokes ALL of the user's sessions in the same transaction.
+        CREATE TABLE IF NOT EXISTS password_resets (
+            id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            token_hash  TEXT NOT NULL UNIQUE,
+            user_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+            expires_at  TIMESTAMPTZ NOT NULL,
+            used_at     TIMESTAMPTZ
+        );
+        CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets(user_id);
+        """,
+    ),
+)
 
 
 class PostgresClient:
@@ -424,10 +700,24 @@ class PostgresClient:
         self._max_size = max_size
         self._pool: asyncpg.Pool | None = None
         self._pool_loop: asyncio.AbstractEventLoop | None = None
+        self._pools_by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncpg.Pool] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._locks_by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._schema_applied: bool = False
 
     # ------------------------------------------------------------------
     # Connection lifecycle
     # ------------------------------------------------------------------
+
+    def _loop_lock(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
+        lock = self._locks_by_loop.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks_by_loop[loop] = lock
+        return lock
 
     async def connect(self) -> None:
         """Open the connection pool and apply schema DDL (idempotent)."""
@@ -436,34 +726,91 @@ class PostgresClient:
         except RuntimeError:
             running = None
 
-        if (
-            self._pool is not None
-            and running is not None
-            and self._pool_loop is not None
-            and self._pool_loop is not running
-        ):
-            self._pool = None
-            self._pool_loop = None
+        if running is not None:
+            cached = self._pools_by_loop.get(running)
+            if cached is not None:
+                self._pool = cached
+                self._pool_loop = running
+                return
+            if self._pool is not None and self._pool_loop is None:
+                return
+            async with self._loop_lock(running):
+                cached = self._pools_by_loop.get(running)
+                if cached is not None:
+                    self._pool = cached
+                    self._pool_loop = running
+                    return
+                pool = await self._create_pool()
+                self._pools_by_loop[running] = pool
+                self._pool = pool
+                self._pool_loop = running
+                if not self._schema_applied:
+                    await self._apply_schema(pool)
+                return
 
         if self._pool is None:
-            self._pool = await asyncpg.create_pool(
-                self._dsn,
-                min_size=self._min_size,
-                max_size=self._max_size,
-            )
-            self._pool_loop = running
-            await self._apply_schema()
+            pool = await self._create_pool()
+            self._pool = pool
+            self._pool_loop = None
+            if not self._schema_applied:
+                await self._apply_schema(pool)
+
+    def _pool_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for ``asyncpg.create_pool``.
+
+        ``POSTGRES_STATEMENT_CACHE_SIZE=0`` disables asyncpg's prepared-statement
+        cache, which a transaction-mode PgBouncer (Fly Managed Postgres' pooled
+        endpoint) cannot serve (SYS-5).
+        """
+        kwargs: dict[str, Any] = {"min_size": self._min_size, "max_size": self._max_size}
+        if settings.postgres_statement_cache_size is not None:
+            kwargs["statement_cache_size"] = settings.postgres_statement_cache_size
+        return kwargs
+
+    async def _create_pool(self) -> asyncpg.Pool:
+        return await asyncpg.create_pool(self._dsn, **self._pool_kwargs())
 
     async def close(self) -> None:
         """Close all pooled connections gracefully."""
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None:
+            loop_pool = self._pools_by_loop.pop(running, None)
+            if loop_pool is not None:
+                await loop_pool.close()
+                if self._pool is loop_pool:
+                    self._pool = None
+                    self._pool_loop = None
+                return
         if self._pool is not None:
-            await self._pool.close()
+            if self._pool_loop in (None, running):
+                await self._pool.close()
             self._pool = None
             self._pool_loop = None
 
-    async def _apply_schema(self) -> None:
-        async with self._pool.acquire() as conn:  # type: ignore[union-attr]
+    async def _apply_schema(self, pool: asyncpg.Pool | None = None) -> None:
+        target_pool = pool or self._pool
+        async with target_pool.acquire() as conn, conn.transaction():  # type: ignore[union-attr]
             await conn.execute(_SCHEMA_SQL)
+            for version, migration_sql in _MIGRATIONS:
+                checksum = hashlib.sha256(migration_sql.encode()).hexdigest()
+                row = await conn.fetchrow(
+                    "SELECT checksum FROM schema_migrations WHERE version = $1",
+                    version,
+                )
+                if row is not None:
+                    if row["checksum"] != checksum:
+                        raise RuntimeError(f"Checksum mismatch for schema migration {version}")
+                    continue
+                await conn.execute(migration_sql)
+                await conn.execute(
+                    "INSERT INTO schema_migrations (version, checksum) VALUES ($1, $2)",
+                    version,
+                    checksum,
+                )
+        self._schema_applied = True
 
     # ------------------------------------------------------------------
     # Health check
@@ -530,8 +877,9 @@ class PostgresClient:
                 """
                 INSERT INTO llm_providers
                     (id, name, provider, model, api_key, base_url,
-                     model_params, role, status, latency_ms, is_default, updated_at)
-                VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,now())
+                     model_params, role, status, latency_ms, is_default,
+                     embedding_dimension, embedding_provider_id, updated_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,now())
                 ON CONFLICT (id) DO UPDATE SET
                     name         = EXCLUDED.name,
                     provider     = EXCLUDED.provider,
@@ -543,19 +891,42 @@ class PostgresClient:
                     status       = EXCLUDED.status,
                     latency_ms   = EXCLUDED.latency_ms,
                     is_default   = EXCLUDED.is_default,
+                    -- A caller that does not give the dimension keeps it, but
+                    -- only while the row is still the same model.
+                    embedding_dimension = COALESCE(
+                        EXCLUDED.embedding_dimension,
+                        CASE WHEN llm_providers.model = EXCLUDED.model
+                              AND llm_providers.provider = EXCLUDED.provider
+                             THEN llm_providers.embedding_dimension END),
+                    embedding_provider_id = CASE WHEN $14
+                        THEN EXCLUDED.embedding_provider_id
+                        ELSE llm_providers.embedding_provider_id END,
                     updated_at   = now()
                 """,
                 provider["id"],
                 provider["name"],
                 provider["provider"],
                 provider["model"],
-                provider.get("api_key", ""),
+                encrypt_provider_api_key(provider.get("api_key", "")),
                 provider.get("base_url"),
                 json.dumps(provider.get("model_params", {})),
                 provider.get("role", "standard"),
                 provider.get("status", "unconfigured"),
                 provider.get("latency_ms"),
                 bool(provider.get("is_default", False)),
+                provider.get("embedding_dimension"),
+                provider.get("embedding_provider_id"),
+                "embedding_provider_id" in provider,
+            )
+
+    async def provider_set_embedding_dimension(self, provider_id: str, dimension: int) -> None:
+        """Record the measured vector length of an embedding model."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE llm_providers SET embedding_dimension = $2, updated_at = now() WHERE id = $1",
+                provider_id,
+                dimension,
             )
 
     async def provider_delete(self, provider_id: str) -> None:
@@ -932,18 +1303,516 @@ class PostgresClient:
             return [self._row_to_dict(r) for r in rows]
 
     # ------------------------------------------------------------------
-    # worlds
+    # users, browser sessions, and API tokens
     # ------------------------------------------------------------------
 
-    async def worlds_list(self, active_only: bool = False) -> list[dict[str, Any]]:
+    async def user_create(self, user: dict[str, Any]) -> dict[str, Any]:
         pool = await self._get_pool()
-        sql = "SELECT * FROM worlds"
-        if active_only:
-            sql += " WHERE active = TRUE"
-        sql += " ORDER BY name"
         async with pool.acquire() as conn:
-            rows = await conn.fetch(sql)
+            row = await conn.fetchrow(
+                """
+                INSERT INTO users (
+                    id, email, email_normalized, username, username_normalized,
+                    password_hash, display_name, is_admin
+                )
+                VALUES (COALESCE($1, gen_random_uuid()), $2, $3, $4, $5, $6, $7, $8)
+                RETURNING *
+                """,
+                user.get("id"),
+                user["email"],
+                user["email_normalized"],
+                user["username"],
+                user["username_normalized"],
+                user["password_hash"],
+                user.get("display_name", ""),
+                bool(user.get("is_admin", False)),
+            )
+            return self._row_to_dict(row)
+
+    async def user_get_by_id(self, user_id: UUID) -> dict[str, Any] | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM users WHERE id = $1", user_id)
+            return self._row_to_dict(row) if row else None
+
+    async def user_get_by_login(self, normalized_login: str) -> dict[str, Any] | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM users
+                WHERE email_normalized = $1 OR username_normalized = $1
+                """,
+                normalized_login,
+            )
+            return self._row_to_dict(row) if row else None
+
+    async def user_update_password_hash(self, user_id: UUID, password_hash: str) -> None:
+        """Rehash-on-login: store a freshly generated hash for an existing user."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1",
+                user_id,
+                password_hash,
+            )
+
+    async def user_set_email_verified(self, user_id: UUID, verified: bool) -> None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE users SET email_verified = $2, updated_at = now() WHERE id = $1",
+                user_id,
+                verified,
+            )
+
+    async def user_set_banned(self, user_id: UUID, banned: bool, reason: str | None) -> bool:
+        """Ban/unban an account. Banned sessions are rejected at resolution time."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE users SET is_banned = $2,
+                    banned_at = CASE WHEN $2 THEN now() ELSE NULL END,
+                    banned_reason = CASE WHEN $2 THEN $3 ELSE NULL END,
+                    updated_at = now()
+                WHERE id = $1
+                """,
+                user_id,
+                banned,
+                reason,
+            )
+            return bool(result == "UPDATE 1")
+
+    async def user_set_admin(self, user_id: UUID, is_admin: bool) -> bool:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE users SET is_admin = $2, updated_at = now() WHERE id = $1",
+                user_id,
+                is_admin,
+            )
+            return bool(result == "UPDATE 1")
+
+    async def users_list_admin(self, q: str | None, limit: int, offset: int) -> list[dict[str, Any]]:
+        """Admin-only user listing with optional search over email/username."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            if q:
+                rows = await conn.fetch(
+                    """
+                    SELECT * FROM users
+                    WHERE email_normalized LIKE $1 OR username_normalized LIKE $1
+                    ORDER BY created_at DESC
+                    LIMIT $2 OFFSET $3
+                    """,
+                    f"%{q}%",
+                    limit,
+                    offset,
+                )
+            else:
+                rows = await conn.fetch(
+                    "SELECT * FROM users ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+                    limit,
+                    offset,
+                )
             return [self._row_to_dict(r) for r in rows]
+
+    async def users_count_admin(self, q: str | None) -> int:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            if q:
+                return int(
+                    await conn.fetchval(
+                        "SELECT count(*) FROM users WHERE email_normalized LIKE $1 OR username_normalized LIKE $1",
+                        f"%{q}%",
+                    )
+                )
+            return int(await conn.fetchval("SELECT count(*) FROM users"))
+
+    async def oauth_account_upsert(self, account: dict[str, Any]) -> dict[str, Any]:
+        """Link an OAuth identity to a user; idempotent on (provider, account id)."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO oauth_accounts (user_id, provider, provider_account_id, email)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (provider, provider_account_id) DO UPDATE SET
+                    user_id = EXCLUDED.user_id,
+                    email = EXCLUDED.email
+                RETURNING *
+                """,
+                account["user_id"],
+                account["provider"],
+                account["provider_account_id"],
+                account.get("email", ""),
+            )
+            return self._row_to_dict(row)
+
+    async def oauth_account_get(self, provider: str, provider_account_id: str) -> dict[str, Any] | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM oauth_accounts WHERE provider = $1 AND provider_account_id = $2",
+                provider,
+                provider_account_id,
+            )
+            return self._row_to_dict(row) if row else None
+
+    async def session_create(
+        self,
+        *,
+        token_hash: str,
+        user_id: UUID,
+        expires_at: Any,
+    ) -> dict[str, Any]:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO auth_sessions (token_hash, user_id, expires_at)
+                VALUES ($1, $2, $3)
+                RETURNING *
+                """,
+                token_hash,
+                user_id,
+                expires_at,
+            )
+            return self._row_to_dict(row)
+
+    async def session_get(self, token_hash: str) -> dict[str, Any] | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM auth_sessions WHERE token_hash = $1",
+                token_hash,
+            )
+            return self._row_to_dict(row) if row else None
+
+    async def session_delete(self, token_hash: str) -> bool:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM auth_sessions WHERE token_hash = $1", token_hash)
+            return bool(result == "DELETE 1")
+
+    async def session_touch(self, token_hash: str) -> None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE auth_sessions SET last_seen_at = now() WHERE token_hash = $1",
+                token_hash,
+            )
+
+    async def sessions_list_for_user(self, user_id: UUID) -> list[dict[str, Any]]:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM auth_sessions WHERE user_id = $1 ORDER BY created_at DESC",
+                user_id,
+            )
+            return [self._row_to_dict(r) for r in rows]
+
+    async def session_delete_all_for_user(self, user_id: UUID, except_token_hash: str | None = None) -> int:
+        """Revoke all of a user's sessions, optionally keeping one (the current)."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            if except_token_hash is not None:
+                result = await conn.execute(
+                    "DELETE FROM auth_sessions WHERE user_id = $1 AND token_hash <> $2",
+                    user_id,
+                    except_token_hash,
+                )
+            else:
+                result = await conn.execute("DELETE FROM auth_sessions WHERE user_id = $1", user_id)
+            try:
+                return int(str(result).split()[-1])
+            except (ValueError, IndexError):
+                return 0
+
+    async def api_token_create(self, token: dict[str, Any]) -> dict[str, Any]:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO api_tokens (
+                    user_id, name, token_prefix, token_hash, expires_at
+                )
+                VALUES ($1, $2, $3, $4, $5)
+                RETURNING *
+                """,
+                token["user_id"],
+                token["name"],
+                token["token_prefix"],
+                token["token_hash"],
+                token.get("expires_at"),
+            )
+            return self._row_to_dict(row)
+
+    async def api_token_get_by_hash(self, token_hash: str) -> dict[str, Any] | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM api_tokens WHERE token_hash = $1",
+                token_hash,
+            )
+            return self._row_to_dict(row) if row else None
+
+    async def api_tokens_list(self, user_id: UUID) -> list[dict[str, Any]]:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC",
+                user_id,
+            )
+            return [self._row_to_dict(row) for row in rows]
+
+    async def api_token_revoke(self, token_id: UUID, user_id: UUID) -> bool:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE api_tokens SET revoked_at = now()
+                WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+                """,
+                token_id,
+                user_id,
+            )
+            return bool(result == "UPDATE 1")
+
+    async def api_token_touch(self, token_hash: str) -> None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE api_tokens SET last_used_at = now() WHERE token_hash = $1",
+                token_hash,
+            )
+
+    # ------------------------------------------------------------------
+    # Signup invites (invite-only signup, UX-2)
+    # ------------------------------------------------------------------
+
+    async def invite_create(self, invite: dict[str, Any]) -> dict[str, Any]:
+        """Persist a new invite from its token HASH (the raw value is never stored)."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO invites (token_hash, email, created_by, expires_at)
+                VALUES ($1, $2, $3, $4)
+                RETURNING *
+                """,
+                invite["token_hash"],
+                invite.get("email"),
+                invite.get("created_by"),
+                invite["expires_at"],
+            )
+            return self._row_to_dict(row)
+
+    async def invites_list(self) -> list[dict[str, Any]]:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch("SELECT * FROM invites ORDER BY created_at DESC")
+            return [self._row_to_dict(r) for r in rows]
+
+    async def invite_revoke(self, invite_id: UUID) -> bool:
+        """Mark an invite revoked. Idempotent: an already-revoked invite stays revoked."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE invites SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1",
+                invite_id,
+            )
+            return bool(result == "UPDATE 1")
+
+    async def user_create_with_invite(self, user: dict[str, Any], invite_token_hash: str) -> dict[str, Any] | None:
+        """Create an account AND consume its signup invite in one transaction.
+
+        The conditional ``UPDATE ... WHERE used_at IS NULL AND revoked_at IS
+        NULL AND expires_at > now()`` makes the consume atomic: two concurrent
+        signups racing on the same token leave exactly one account, and a
+        unique violation on the new account rolls the transaction back with
+        the invite untouched. Returns ``None`` when the invite is not usable
+        (unknown, expired, revoked or already used) — no account is created.
+        """
+
+        class _InviteUnavailable(Exception):
+            """Roll the transaction back without surfacing as an error."""
+
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            try:
+                async with conn.transaction():
+                    row = await conn.fetchrow(
+                        """
+                        INSERT INTO users (
+                            id, email, email_normalized, username, username_normalized,
+                            password_hash, display_name, is_admin
+                        )
+                        VALUES (COALESCE($1, gen_random_uuid()), $2, $3, $4, $5, $6, $7, $8)
+                        RETURNING *
+                        """,
+                        user.get("id"),
+                        user["email"],
+                        user["email_normalized"],
+                        user["username"],
+                        user["username_normalized"],
+                        user["password_hash"],
+                        user.get("display_name", ""),
+                        bool(user.get("is_admin", False)),
+                    )
+                    consumed = await conn.fetchrow(
+                        """
+                        UPDATE invites
+                        SET used_by = $1, used_at = now()
+                        WHERE token_hash = $2
+                          AND used_at IS NULL
+                          AND revoked_at IS NULL
+                          AND expires_at > now()
+                        RETURNING id
+                        """,
+                        row["id"],
+                        invite_token_hash,
+                    )
+                    if consumed is None:
+                        raise _InviteUnavailable
+                    return self._row_to_dict(row)
+            except _InviteUnavailable:
+                return None
+
+    # ------------------------------------------------------------------
+    # Password resets (email + admin-issued, UX-2)
+    # ------------------------------------------------------------------
+
+    async def password_reset_create(self, reset: dict[str, Any]) -> dict[str, Any]:
+        """Persist a password-reset token HASH for a user (raw value never stored)."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO password_resets (token_hash, user_id, expires_at)
+                VALUES ($1, $2, $3)
+                RETURNING *
+                """,
+                reset["token_hash"],
+                reset["user_id"],
+                reset["expires_at"],
+            )
+            return self._row_to_dict(row)
+
+    async def password_reset_consume(self, token_hash: str, password_hash: str) -> dict[str, Any] | None:
+        """Single-use consume: set the new password and revoke ALL sessions.
+
+        One transaction: the token is marked used only if it is still unused
+        and unexpired; the password update and the session wipe ride along,
+        so a failure rolls everything back and the token stays usable.
+        Returns the updated user row, or ``None`` for an unknown/used/expired
+        token. Never touches ``is_banned`` — a reset does not un-ban.
+        """
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                claimed = await conn.fetchrow(
+                    """
+                    UPDATE password_resets
+                    SET used_at = now()
+                    WHERE token_hash = $1
+                      AND used_at IS NULL
+                      AND expires_at > now()
+                    RETURNING user_id
+                    """,
+                    token_hash,
+                )
+                if claimed is None:
+                    return None
+                user = await conn.fetchrow(
+                    """
+                    UPDATE users
+                    SET password_hash = $2, updated_at = now()
+                    WHERE id = $1
+                    RETURNING *
+                    """,
+                    claimed["user_id"],
+                    password_hash,
+                )
+                if user is None:
+                    return None
+                await conn.execute("DELETE FROM auth_sessions WHERE user_id = $1", claimed["user_id"])
+                return self._row_to_dict(user)
+
+    # ------------------------------------------------------------------
+    # multiverses and worlds
+    # ------------------------------------------------------------------
+
+    async def multiverse_upsert(self, multiverse: dict[str, Any]) -> None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO multiverses (id, owner_id, label, active, updated_at)
+                VALUES ($1, $2, $3, $4, now())
+                ON CONFLICT (id) DO UPDATE SET
+                    label = EXCLUDED.label,
+                    active = EXCLUDED.active,
+                    updated_at = now()
+                """,
+                multiverse["id"],
+                multiverse.get("owner_id"),
+                multiverse["label"],
+                bool(multiverse.get("active", True)),
+            )
+
+    async def multiverse_get_for_owner(
+        self,
+        multiverse_id: str,
+        owner_id: UUID,
+    ) -> dict[str, Any] | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM multiverses WHERE id = $1 AND owner_id = $2",
+                multiverse_id,
+                owner_id,
+            )
+            return self._row_to_dict(row) if row else None
+
+    async def multiverses_list(self, owner_id: UUID) -> list[dict[str, Any]]:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM multiverses WHERE owner_id = $1 ORDER BY label",
+                owner_id,
+            )
+            return [self._row_to_dict(row) for row in rows]
+
+    async def multiverse_delete(self, multiverse_id: str) -> None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM multiverses WHERE id = $1", multiverse_id)
+
+    async def worlds_list(
+        self,
+        owner_id: UUID,
+        active_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        pool = await self._get_pool()
+        sql = "SELECT * FROM worlds WHERE owner_id = $1"
+        if active_only:
+            sql += " AND active = TRUE"
+        sql += " ORDER BY label"
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(sql, owner_id)
+            return [self._row_to_dict(r) for r in rows]
+
+    async def world_get_for_owner(self, world_id: str, owner_id: UUID) -> dict[str, Any] | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM worlds WHERE id = $1 AND owner_id = $2",
+                world_id,
+                owner_id,
+            )
+            return self._row_to_dict(row) if row else None
 
     async def world_get(self, world_id: str) -> dict[str, Any] | None:
         pool = await self._get_pool()
@@ -956,23 +1825,77 @@ class PostgresClient:
         Register or refresh a world pointer.
         ``id`` must match the corresponding Neo4j Universe.id.
         ``label`` is a cached display name read from Neo4j — update it whenever
-        the Neo4j node changes.
+        the Neo4j node changes. ``kind`` is ``world`` (default) or
+        ``conversatory`` for the hidden per-user character host; an upsert
+        without ``kind`` preserves the existing marker.
         """
         pool = await self._get_pool()
         async with pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO worlds (id, label, active, updated_at)
-                VALUES ($1,$2,$3,now())
+                INSERT INTO worlds (id, owner_id, multiverse_id, label, active, kind, updated_at)
+                VALUES ($1, $2, $3, $4, $5, COALESCE($6, 'world'), now())
                 ON CONFLICT (id) DO UPDATE SET
-                    label      = EXCLUDED.label,
-                    active     = EXCLUDED.active,
-                    updated_at = now()
+                    multiverse_id = EXCLUDED.multiverse_id,
+                    label         = EXCLUDED.label,
+                    active        = EXCLUDED.active,
+                    kind          = COALESCE($6, worlds.kind),
+                    updated_at    = now()
                 """,
                 world["id"],
+                world.get("owner_id"),
+                world.get("multiverse_id"),
                 world["label"],
                 bool(world.get("active", True)),
+                world.get("kind"),
             )
+
+    async def ownership_backfill(self, owner_id: UUID) -> dict[str, int]:
+        """Assign the pre-auth rows (no owner) to one owner, idempotently.
+
+        Rows created before the ownership registry existed carry a NULL
+        ``owner_id``, so only the local account can reach them. This gives
+        them an owner permanently. Running it twice changes nothing the
+        second time: only rows that still have no owner are touched, and
+        rows that already have a *different* owner are left alone.
+
+        Returns:
+            How many worlds and multiverses were claimed.
+        """
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            worlds = await conn.execute(
+                """
+                UPDATE worlds SET owner_id = $1, updated_at = now()
+                WHERE owner_id IS NULL
+                """,
+                owner_id,
+            )
+            multiverses = await conn.execute(
+                """
+                UPDATE multiverses SET owner_id = $1, updated_at = now()
+                WHERE owner_id IS NULL
+                """,
+                owner_id,
+            )
+        return {
+            "worlds": int(str(worlds).split()[-1]) if str(worlds).split() else 0,
+            "multiverses": int(str(multiverses).split()[-1]) if str(multiverses).split() else 0,
+        }
+
+    async def world_get_conversatory(self, owner_id: UUID) -> dict[str, Any] | None:
+        """Return the owner's hidden per-user Conversatory universe row, if any.
+
+        Found through the ownership registry (``worlds.kind = 'conversatory'``),
+        never by universe name.
+        """
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM worlds WHERE owner_id = $1 AND kind = 'conversatory' LIMIT 1",
+                owner_id,
+            )
+            return self._row_to_dict(row) if row else None
 
     async def world_delete(self, world_id: str) -> None:
         pool = await self._get_pool()
@@ -1002,9 +1925,8 @@ class PostgresClient:
                     qdrant_collection,
                     minio_bucket,
                     minio_prefix,
-                    opensearch_index_prefix,
                     updated_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now())
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,now())
                 ON CONFLICT (world_id) DO UPDATE SET
                     neo4j_database            = EXCLUDED.neo4j_database,
                     mongodb_database          = EXCLUDED.mongodb_database,
@@ -1012,7 +1934,6 @@ class PostgresClient:
                     qdrant_collection         = EXCLUDED.qdrant_collection,
                     minio_bucket              = EXCLUDED.minio_bucket,
                     minio_prefix              = EXCLUDED.minio_prefix,
-                    opensearch_index_prefix   = EXCLUDED.opensearch_index_prefix,
                     updated_at                = now()
                 """,
                 bindings["world_id"],
@@ -1022,7 +1943,6 @@ class PostgresClient:
                 bindings.get("qdrant_collection", "monitor_memories"),
                 bindings.get("minio_bucket", "monitor"),
                 bindings.get("minio_prefix", ""),
-                bindings.get("opensearch_index_prefix", ""),
             )
 
     async def world_full_get(self, world_id: str) -> dict[str, Any] | None:
@@ -1033,7 +1953,7 @@ class PostgresClient:
                 """
                 SELECT w.*, b.neo4j_database, b.mongodb_database,
                        b.mongodb_collection_prefix, b.qdrant_collection,
-                       b.minio_bucket, b.minio_prefix, b.opensearch_index_prefix
+                       b.minio_bucket, b.minio_prefix
                 FROM   worlds w
                 LEFT   JOIN world_db_bindings b ON b.world_id = w.id
                 WHERE  w.id = $1
@@ -1054,7 +1974,7 @@ class PostgresClient:
                 """
                 SELECT w.*, b.neo4j_database, b.mongodb_database,
                        b.mongodb_collection_prefix, b.qdrant_collection,
-                       b.minio_bucket, b.minio_prefix, b.opensearch_index_prefix
+                       b.minio_bucket, b.minio_prefix
                 FROM   active_world aw
                 JOIN   worlds w ON w.id = aw.world_id
                 LEFT   JOIN world_db_bindings b ON b.world_id = w.id
@@ -1169,25 +2089,140 @@ class PostgresClient:
     # user_preferences
     # ------------------------------------------------------------------
 
-    async def pref_get(self, key: str) -> dict[str, Any] | None:
+    async def pref_get(self, user_id: UUID, key: str) -> dict[str, Any] | None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT value FROM user_preferences WHERE key = $1", key)
+            row = await conn.fetchrow(
+                "SELECT value FROM user_preferences_by_user WHERE user_id = $1 AND key = $2",
+                user_id,
+                key,
+            )
             return dict(row["value"]) if row else None
 
-    async def pref_set(self, key: str, value: dict[str, Any]) -> None:
+    async def pref_set(self, user_id: UUID, key: str, value: dict[str, Any]) -> None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO user_preferences (key, value, updated_at)
-                VALUES ($1, $2::jsonb, now())
-                ON CONFLICT (key) DO UPDATE
+                INSERT INTO user_preferences_by_user (user_id, key, value, updated_at)
+                VALUES ($1, $2, $3::jsonb, now())
+                ON CONFLICT (user_id, key) DO UPDATE
                     SET value = EXCLUDED.value, updated_at = now()
                 """,
+                user_id,
                 key,
                 json.dumps(value),
             )
+
+    # ------------------------------------------------------------------
+    # user usage + daily quota (multi-tenancy)
+    # ------------------------------------------------------------------
+
+    async def usage_record(
+        self,
+        user_id: UUID,
+        *,
+        tokens: int = 0,
+        calls: int = 0,
+        day: Any = None,
+    ) -> dict[str, Any]:
+        """Add ``tokens``/``calls`` to the user's daily usage (UTC day).
+
+        This is the single write path for usage accounting: the quota guard
+        charges one call per model-spending request, and the LLM layer adds
+        real token counts after each model call.
+        """
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO user_usage_daily (user_id, usage_day, tokens, calls, updated_at)
+                VALUES ($1, COALESCE($4::date, (now() AT TIME ZONE 'utc')::date), $2, $3, now())
+                ON CONFLICT (user_id, usage_day) DO UPDATE SET
+                    tokens     = user_usage_daily.tokens + EXCLUDED.tokens,
+                    calls      = user_usage_daily.calls + EXCLUDED.calls,
+                    updated_at = now()
+                RETURNING *
+                """,
+                user_id,
+                int(tokens),
+                int(calls),
+                day,
+            )
+            return self._row_to_dict(row) if row else {}
+
+    async def usage_get(self, user_id: UUID, day: Any = None) -> dict[str, Any]:
+        """The user's usage totals for one UTC day (zeroed row when none)."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT COALESCE(SUM(tokens), 0) AS tokens, COALESCE(SUM(calls), 0) AS calls
+                FROM   user_usage_daily
+                WHERE  user_id = $1
+                  AND  usage_day = COALESCE($2::date, (now() AT TIME ZONE 'utc')::date)
+                """,
+                user_id,
+                day,
+            )
+            return self._row_to_dict(row) if row else {"tokens": 0, "calls": 0}
+
+    async def usage_limit_get(self, user_id: UUID) -> dict[str, Any] | None:
+        """The user's per-user quota override row, or None (env defaults apply)."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM user_usage_limits WHERE user_id = $1", user_id)
+            return self._row_to_dict(row) if row else None
+
+    async def usage_limit_set(
+        self,
+        user_id: UUID,
+        *,
+        daily_token_cap: int | None,
+        daily_call_cap: int | None,
+        exempt: bool = False,
+    ) -> dict[str, Any]:
+        """Set (or clear) the user's quota overrides. ``None`` falls back to env."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO user_usage_limits
+                    (user_id, daily_token_cap, daily_call_cap, exempt, updated_at)
+                VALUES ($1, $2, $3, $4, now())
+                ON CONFLICT (user_id) DO UPDATE SET
+                    daily_token_cap = EXCLUDED.daily_token_cap,
+                    daily_call_cap  = EXCLUDED.daily_call_cap,
+                    exempt          = EXCLUDED.exempt,
+                    updated_at      = now()
+                RETURNING *
+                """,
+                user_id,
+                daily_token_cap,
+                daily_call_cap,
+                bool(exempt),
+            )
+            return self._row_to_dict(row) if row else {}
+
+    async def usage_admin_summary(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Per-user usage for the current UTC day, for the admin view."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT u.id AS user_id, u.username, u.email,
+                       COALESCE(s.tokens, 0) AS tokens,
+                       COALESCE(s.calls, 0)  AS calls
+                FROM   users u
+                LEFT   JOIN user_usage_daily s
+                       ON s.user_id = u.id
+                      AND s.usage_day = (now() AT TIME ZONE 'utc')::date
+                ORDER  BY (COALESCE(s.tokens, 0) + COALESCE(s.calls, 0)) DESC
+                LIMIT  $1
+                """,
+                int(limit),
+            )
+            return [self._row_to_dict(r) for r in rows]
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -1199,24 +2234,31 @@ class PostgresClient:
         except RuntimeError:
             running = None
 
-        if (
-            self._pool is not None
-            and running is not None
-            and self._pool_loop is not None
-            and self._pool_loop is not running
-        ):
-            self._pool = None
-            self._pool_loop = None
+        if running is not None:
+            cached = self._pools_by_loop.get(running)
+            if cached is not None:
+                return cached
 
-        if self._pool is None:
-            await self.connect()
+        if self._pool is not None and (running is None or self._pool_loop is None or self._pool_loop is running):
+            return self._pool
+
+        await self.connect()
+        if running is not None:
+            cached = self._pools_by_loop.get(running)
+            if cached is not None:
+                return cached
         if self._pool is None:
             raise RuntimeError("PostgreSQL pool not initialized")
         return self._pool
 
     @staticmethod
     def _row_to_dict(row: Any) -> dict[str, Any]:
-        """Convert an asyncpg Record to a plain dict, expanding JSONB fields."""
+        """Convert an asyncpg Record to a plain dict, expanding JSONB fields.
+
+        Provider rows additionally get their ``api_key`` decrypted so every
+        consumer sees plaintext inside the process and only the stored form
+        is ciphertext.
+        """
         import json as _json
 
         d = dict(row)
@@ -1233,6 +2275,8 @@ class PostgresClient:
             # Timestamps → ISO strings for easy JSON serialisation downstream.
             if hasattr(v, "isoformat"):
                 d[k] = v.isoformat()
+        if "api_key" in d and isinstance(d.get("api_key"), str):
+            d["api_key"] = decrypt_provider_api_key(d["api_key"])
         return d
 
 

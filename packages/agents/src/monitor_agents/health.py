@@ -87,8 +87,9 @@ async def check_all_services(*, force: bool = False) -> dict[str, Any]:
             )
 
             checker = get_embedding_health_checker()
-            checker.last_cached_status(force=True)
-        except Exception as exc:
+            if checker is not None:
+                checker.last_cached_status(force=True)
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in check_all_services)
             logger.debug("Force-refresh of embedding cache failed: %s", exc)
     return status
 

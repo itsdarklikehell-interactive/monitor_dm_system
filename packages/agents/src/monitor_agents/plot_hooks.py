@@ -19,13 +19,17 @@ from __future__ import annotations
 import json
 import logging
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 
 from monitor_agents.base import BaseAgent
+from monitor_data.schemas.game_systems import EncounterDifficulty
 
 logger = logging.getLogger(__name__)
+
+# neo4j_list_facts refuses a larger page.
+_FACT_PAGE = 100
 
 
 # =============================================================================
@@ -36,6 +40,7 @@ logger = logging.getLogger(__name__)
 class PlotHook(BaseModel):
     """A suggested narrative hook for the GM."""
 
+    hook_id: str = Field(default_factory=lambda: str(uuid4()))
     thread_id: str | None = Field(None, description="Related plot thread ID, if any")
     title: str = Field(description="Short title for the hook")
     description: str = Field(description="What the hook involves")
@@ -51,6 +56,14 @@ class PlotHook(BaseModel):
         default_factory=list,
         description="Entity names connected to this hook",
     )
+    potential_outcomes: list[str] = Field(
+        default_factory=list,
+        description="Plausible outcomes if the GM uses this hook",
+    )
+    connected_threads: list[str] = Field(
+        default_factory=list,
+        description="Existing thread titles this hook advances",
+    )
 
 
 class Contradiction(BaseModel):
@@ -64,6 +77,37 @@ class Contradiction(BaseModel):
     )
     explanation: str = Field(description="Why these facts contradict")
     suggestion: str = Field(description="How to resolve the contradiction")
+    conflict_type: str = Field(
+        default="semantic",
+        description="semantic | timeline | location | relationship | rule",
+    )
+    scope: str = Field(default="universe", description="universe | story | scene")
+    fact_a_id: str | None = None
+    fact_b_id: str | None = None
+    suggested_resolutions: list[str] = Field(
+        default_factory=lambda: [
+            "retcon_older",
+            "retcon_newer",
+            "apparent_contradiction",
+            "explanation_fact",
+        ]
+    )
+
+
+class PrepItem(BaseModel):
+    """One actionable item in a session-prep checklist."""
+
+    item_id: str = Field(default_factory=lambda: str(uuid4()))
+    category: str = Field(default="lore", description="npc | location | combat | lore | hook")
+    description: str = Field(description="What the GM should prepare")
+    status: str = Field(default="pending", description="pending | ready | skipped")
+    generated_content: str | None = None
+
+
+class PrepItemGenerationResponse(BaseModel):
+    """LLM response wrapper for on-demand prep content."""
+
+    content: str = Field(description="Generated prep material for the item")
 
 
 class SessionPrep(BaseModel):
@@ -74,6 +118,14 @@ class SessionPrep(BaseModel):
     hooks: list[PlotHook] = Field(default_factory=list, description="Suggested narrative hooks")
     npc_reminders: list[str] = Field(default_factory=list, description="NPCs the GM should remember")
     world_state_changes: list[str] = Field(default_factory=list, description="Recent changes to the world state")
+    checklist: list[PrepItem] = Field(default_factory=list, description="Actionable prep checklist")
+    encounter_difficulty: EncounterDifficulty | None = Field(
+        default=None,
+        description=(
+            "How fair the proposed encounter is for this party (CF-13). "
+            "None when the party or the proposed opponents carry no numbers."
+        ),
+    )
 
 
 class Handout(BaseModel):
@@ -83,7 +135,7 @@ class Handout(BaseModel):
     content: str = Field(description="Handout content in markdown format")
     handout_type: str = Field(
         default="letter",
-        description="Type of handout: letter, map_note, prophecy, journal_entry, notice, rumor",
+        description="Type of handout: letter, map_note, prophecy, journal_entry, notice, rumor, campaign_summary",
     )
     related_entities: list[str] = Field(default_factory=list, description="Entity names referenced in the handout")
     tone: str = Field(
@@ -194,7 +246,8 @@ class PlotHookAgent(BaseAgent):
                     "Given the current state of the story (open threads, recent scenes, "
                     "and entity states), suggest compelling plot hooks that the GM can use "
                     "to drive the narrative forward. Each hook should be specific, actionable, "
-                    "and connected to existing story elements."
+                    "and connected to existing story elements. Include potential outcomes and "
+                    "the existing thread titles each hook advances."
                 ),
             },
             {
@@ -217,7 +270,7 @@ class PlotHookAgent(BaseAgent):
             canon_names = extract_canon_entity_names(entities)
             grounded = filter_ungrounded_hooks(result.hooks, canon_names, min_grounded=1)
             return grounded[:max_hooks]
-        except Exception:
+        except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in suggest_hooks)
             logger.warning("LLM hook generation failed, using heuristics", exc_info=True)
             return self._heuristic_hooks(threads, scenes, entities, max_hooks)
 
@@ -229,6 +282,10 @@ class PlotHookAgent(BaseAgent):
         self,
         universe_id: UUID,
         focus_entity_id: UUID | None = None,
+        *,
+        scope: str = "universe",
+        story_id: UUID | None = None,
+        scene_id: UUID | None = None,
     ) -> list[Contradiction]:
         """
         Detect contradictions in the canon for a given universe.
@@ -236,16 +293,27 @@ class PlotHookAgent(BaseAgent):
         Args:
             universe_id: The universe to check
             focus_entity_id: Optional entity to focus on
+            scope: universe, story, or scene
+            story_id: Story scope, when scope='story'
+            scene_id: Scene scope, when scope='scene'
 
         Returns:
             List of detected Contradictions
         """
         # 1. Fetch facts for the universe
-        facts_result = await self.call_tool(
-            "neo4j_list_facts",
-            {"filters": {"universe_id": str(universe_id), "limit": 50}},
-        )
-        facts = self._parse_result(facts_result, "facts", [])
+        facts: list[dict[str, Any]] = []
+        for offset in (0, _FACT_PAGE):
+            page = self._parse_result(
+                await self.call_tool(
+                    "neo4j_list_facts",
+                    {"filters": {"universe_id": str(universe_id), "limit": _FACT_PAGE, "offset": offset}},
+                ),
+                "facts",
+                [],
+            )
+            facts.extend(page)
+            if len(page) < _FACT_PAGE:
+                break
 
         # 2. Fetch entity relationships
         entity_summaries = []
@@ -268,6 +336,18 @@ class PlotHookAgent(BaseAgent):
             for e in entities_list[:10]:
                 entity_summaries.append(f"- {e.get('name', 'Unknown')} ({e.get('entity_type', 'unknown')})")
 
+        # 2b. Events power deterministic timeline checks. This is best-effort
+        # and never blocks semantic detection when the tool is unavailable.
+        events: list[dict[str, Any]] = []
+        try:
+            events_result = await self.call_tool(
+                "neo4j_list_events",
+                {"filters": {"universe_id": str(universe_id), "limit": 100}},
+            )
+            events = self._parse_result(events_result, "events", [])
+        except Exception:  # noqa: BLE001  # reason: timeline checks are additive (in detect_contradictions)
+            events = []
+
         # 3. Build fact list for contradiction analysis
         fact_list = []
         for f in facts[:30]:
@@ -280,7 +360,8 @@ class PlotHookAgent(BaseAgent):
                 "content": (
                     "You are a canon consistency checker for a tabletop RPG. "
                     "Analyze the following facts and identify any contradictions "
-                    "(statements that cannot both be true). Rate severity as: "
+                    "(statements that cannot both be true). Classify each conflict as "
+                    "semantic, timeline, location, relationship, or rule. Rate severity as: "
                     "low (flavor inconsistency), medium (notable contradiction), "
                     "high (plot-breaking contradiction)."
                 ),
@@ -288,7 +369,8 @@ class PlotHookAgent(BaseAgent):
             {
                 "role": "user",
                 "content": (
-                    f"Facts in this universe:\n{chr(10).join(fact_list) or 'No facts found'}\n\n"
+                    f"Scope: {scope}\n"
+                    f"Facts in this scope:\n{chr(10).join(fact_list) or 'No facts found'}\n\n"
                     f"Entities:\n{chr(10).join(entity_summaries) or 'No entities found'}\n\n"
                     "Identify any contradictions."
                 ),
@@ -301,10 +383,16 @@ class PlotHookAgent(BaseAgent):
                 messages,
                 max_tokens=2048,
             )
-            return result.contradictions
-        except Exception:
+            return [
+                *self._timeline_contradictions(events, scope=scope),
+                *[contradiction.model_copy(update={"scope": scope}) for contradiction in result.contradictions],
+            ]
+        except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in detect_contradictions)
             logger.warning("LLM contradiction detection failed", exc_info=True)
-            return self._heuristic_contradictions(facts)
+            return [
+                *self._timeline_contradictions(events, scope=scope),
+                *self._heuristic_contradictions(facts, scope=scope),
+            ]
 
     # ------------------------------------------------------------------
     # CF-7: Session Prep
@@ -370,13 +458,95 @@ class PlotHookAgent(BaseAgent):
             f.get("content", f.get("text", "")) for f in facts[:5] if f.get("canon_level") in ("canon", "established")
         ]
 
+        checklist = [PrepItem(category="npc", description=f"Review NPC: {npc}") for npc in list(set(npc_reminders))[:3]]
+        checklist.extend(PrepItem(category="hook", description=f"Prepare hook: {hook.title}") for hook in hooks[:3])
+        checklist.extend(
+            PrepItem(category="lore", description=f"Review change: {change}") for change in world_changes[:3]
+        )
+
         return SessionPrep(
             recap=recap,
             open_threads=[t.get("title", "Untitled") for t in threads[:5]],
             hooks=hooks,
             npc_reminders=list(set(npc_reminders))[:5],
             world_state_changes=world_changes,
+            checklist=checklist,
+            encounter_difficulty=await self._estimate_encounter(universe_id, story_id, hooks),
         )
+
+    async def _estimate_encounter(
+        self,
+        universe_id: UUID,
+        story_id: UUID | None,
+        hooks: list[PlotHook],
+    ) -> EncounterDifficulty | None:
+        """Rate the encounter a combat hook proposes (CF-13).
+
+        Only combat hooks propose a fight; when tonight's prep suggests no
+        fight, there is nothing to rate and the estimate stays absent.
+        """
+        foes: list[str] = []
+        for hook in hooks:
+            if hook.suggested_scene_type != "combat":
+                continue
+            for name in hook.connected_entities:
+                cleaned = str(name).strip()
+                if cleaned and cleaned not in foes:
+                    foes.append(cleaned)
+        if not foes:
+            return None
+
+        from monitor_agents.encounter_difficulty import EncounterDifficultyAgent
+
+        try:
+            estimate = await EncounterDifficultyAgent().estimate_for_story(
+                universe_id=universe_id,
+                story_id=story_id,
+                foe_names=foes,
+            )
+        except Exception as exc:  # noqa: BLE001  # reason: the estimate is enrichment; the prep must still come back
+            logger.warning("Encounter difficulty estimate failed: %s", exc)
+            return None
+        if not estimate.rated:
+            return None
+        return estimate.to_report()
+
+    async def generate_prep_item(
+        self,
+        universe_id: UUID,
+        story_id: UUID,
+        category: str,
+        description: str,
+    ) -> str:
+        """Generate missing content for one session-prep checklist item."""
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a tabletop GM prep assistant. Generate concise, usable "
+                    "prep material for one checklist item. Keep it grounded in the "
+                    "requested category and description; do not invent canon facts."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Universe: {universe_id}\nStory: {story_id}\n"
+                    f"Category: {category}\nItem: {description}\n"
+                    "Return the generated content only."
+                ),
+            },
+        ]
+        try:
+            result: PrepItemGenerationResponse = await self.call_llm_structured(
+                PrepItemGenerationResponse,
+                messages,
+                max_tokens=800,
+            )
+            return result.content.strip()
+        except Exception:  # noqa: BLE001  # reason: prep generation degrades to a useful placeholder (in generate_prep_item)
+            logger.warning("Prep item generation failed", exc_info=True)
+            return f"{description} — prepare this item before the next session."
 
     # ------------------------------------------------------------------
     # CF-6: Player Handouts
@@ -389,13 +559,15 @@ class PlotHookAgent(BaseAgent):
         focus_entity_id: UUID | None = None,
         tone: str = "mysterious",
         spoiler_level: str = "safe",
+        story_id: UUID | None = None,
     ) -> Handout:
         """
         Generate a player handout from world data.
 
         Creates an in-world document (letter, map note, prophecy, journal entry,
-        notice, or rumor) that can be given to players as a physical or digital
-        handout.
+        notice, rumor, or campaign_summary) that can be given to players as a
+        physical or digital handout. The "campaign_summary" type is anchored on
+        the story's persisted CF-12 arc recap ("campaign so far").
 
         Args:
             universe_id: The universe to draw from
@@ -403,6 +575,8 @@ class PlotHookAgent(BaseAgent):
             focus_entity_id: Optional entity to center the handout around
             tone: Desired tone of the handout
             spoiler_level: How much secret information to include
+            story_id: Optional story for campaign_summary handouts (defaults to
+                the universe's most recent story)
 
         Returns:
             Handout with title, content, and metadata
@@ -454,6 +628,12 @@ class PlotHookAgent(BaseAgent):
         threads = self._parse_result(threads_result, "threads", [])
         thread_summaries = [f"- {t.get('title', 'Untitled')}: {t.get('description', '')}" for t in threads[:5]]
 
+        # 3b. CF-12: a campaign_summary handout is anchored on the story's
+        # persisted arc recap (the "campaign so far" document).
+        campaign_recap_md = ""
+        if handout_type == "campaign_summary":
+            campaign_recap_md = await self._persisted_arc_recap(universe_id, story_id)
+
         # 4. Use LLM to generate handout
         handout_type_descriptions = {
             "letter": "a personal letter from one character to another",
@@ -462,8 +642,19 @@ class PlotHookAgent(BaseAgent):
             "journal_entry": "a diary or journal entry from a character",
             "notice": "a public notice, poster, or announcement",
             "rumor": "a piece of hearsay or tavern gossip",
+            "campaign_summary": (
+                "a campaign summary ('the story so far') handout recapping the whole "
+                "arc so far for players who are catching up"
+            ),
         }
         type_desc = handout_type_descriptions.get(handout_type, "a document")
+
+        campaign_section = ""
+        if handout_type == "campaign_summary":
+            campaign_section = (
+                "Campaign so far (persisted arc recap, CF-12):\n"
+                f"{campaign_recap_md or 'None persisted yet'}\n\n"
+            )
 
         messages = [
             {
@@ -480,6 +671,7 @@ class PlotHookAgent(BaseAgent):
                 "role": "user",
                 "content": (
                     f"Generate {type_desc} for the players.\n\n"
+                    f"{campaign_section}"
                     f"Entities in the world:\n{chr(10).join(entity_summaries) or 'None'}\n\n"
                     f"Known facts:\n{chr(10).join(fact_list) or 'None'}\n\n"
                     f"Open plot threads:\n{chr(10).join(thread_summaries) or 'None'}\n\n"
@@ -499,10 +691,39 @@ class PlotHookAgent(BaseAgent):
             )
             if result.handouts:
                 return result.handouts[0]
-        except Exception:
+        except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in generate_handout)
             logger.warning("LLM handout generation failed, using template", exc_info=True)
 
         return self._template_handout(handout_type, tone, spoiler_level, entity_summaries, fact_list)
+
+    async def _persisted_arc_recap(self, universe_id: UUID, story_id: UUID | None) -> str:
+        """Fetch the persisted CF-12 arc recap markdown for a story ('' when none).
+
+        When no story_id is given, falls back to the universe's most recently
+        created story.
+        """
+        sid = story_id
+        if sid is None:
+            stories_result = await self.call_tool(
+                "neo4j_list_stories",
+                {"params": {"universe_id": str(universe_id), "limit": 1, "sort_by": "created_at", "sort_order": "desc"}},
+            )
+            stories = self._parse_result(stories_result, "stories", [])
+            if not stories:
+                return ""
+            try:
+                sid = UUID(str(stories[0].get("id")))
+            except (ValueError, TypeError, AttributeError):
+                return ""
+        try:
+            recap_result = await self.call_tool("mongodb_get_arc_recap", {"story_id": str(sid)})
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _persisted_arc_recap)
+            logger.warning("Arc recap lookup failed for story %s: %s", sid, exc)
+            return ""
+        recap = self._parse_result(recap_result, {}, {})
+        if not isinstance(recap, dict):
+            return ""
+        return str(recap.get("recap_markdown") or "")
 
     # ------------------------------------------------------------------
     # BaseAgent compliance
@@ -558,7 +779,55 @@ class PlotHookAgent(BaseAgent):
 
         return hooks[:max_hooks]
 
-    def _heuristic_contradictions(self, facts: list[dict[str, Any]]) -> list[Contradiction]:
+    def _timeline_contradictions(
+        self,
+        events: list[dict[str, Any]],
+        scope: str = "universe",
+    ) -> list[Contradiction]:
+        """Detect deterministic event-timeline impossibilities (CF-5)."""
+        contradictions: list[Contradiction] = []
+        by_id = {str(event.get("id")): event for event in events if event.get("id")}
+        for event in events:
+            event_id = str(event.get("id") or "")
+            start = event.get("start_time")
+            end = event.get("end_time")
+            if start and end and str(end) < str(start):
+                contradictions.append(
+                    Contradiction(
+                        fact_a=f"{event.get('title', event_id)} starts at {start}",
+                        fact_b=f"{event.get('title', event_id)} ends at {end}",
+                        severity="high",
+                        explanation="An event cannot end before it starts.",
+                        suggestion="Correct the event timing or retcon the event.",
+                        conflict_type="timeline",
+                        scope=scope,
+                        fact_a_id=event_id or None,
+                        fact_b_id=event_id or None,
+                    )
+                )
+            for later_id in event.get("timeline_before") or []:
+                later = by_id.get(str(later_id))
+                if later and event_id in {str(x) for x in (later.get("timeline_before") or [])}:
+                    contradictions.append(
+                        Contradiction(
+                            fact_a=f"{event.get('title', event_id)} is before {later.get('title', later_id)}",
+                            fact_b=f"{later.get('title', later_id)} is before {event.get('title', event_id)}",
+                            severity="high",
+                            explanation="The event timeline contains a before/after cycle.",
+                            suggestion="Remove one of the conflicting timeline edges.",
+                            conflict_type="timeline",
+                            scope=scope,
+                            fact_a_id=event_id or None,
+                            fact_b_id=str(later_id),
+                        )
+                    )
+        return contradictions[:10]
+
+    def _heuristic_contradictions(
+        self,
+        facts: list[dict[str, Any]],
+        scope: str = "universe",
+    ) -> list[Contradiction]:
         """Detect contradictions using simple heuristics.
 
         Patterns detected:
@@ -594,7 +863,7 @@ class PlotHookAgent(BaseAgent):
             if entity_id:
                 entity_facts.setdefault(entity_id, []).append(f)
 
-        for entity_id, entity_fact_list in entity_facts.items():  # noqa: B007
+        for entity_id, entity_fact_list in entity_facts.items():
             if len(entity_fact_list) < 2:
                 continue
             for i, fa in enumerate(entity_fact_list):
@@ -620,6 +889,8 @@ class PlotHookAgent(BaseAgent):
                                 severity="medium",
                                 explanation="Negation-based contradiction detected.",
                                 suggestion=("Review both facts and determine which is canonical."),
+                                conflict_type="semantic",
+                                scope=scope,
                             )
                         )
                         continue
@@ -634,6 +905,8 @@ class PlotHookAgent(BaseAgent):
                                     severity="high",
                                     explanation=(f"Status contradiction: '{word_a}' vs '{word_b}'."),
                                     suggestion=(f"Resolve the {word_a}/{word_b} conflict for this entity."),
+                                    conflict_type="semantic",
+                                    scope=scope,
                                 )
                             )
                             break
@@ -656,6 +929,8 @@ class PlotHookAgent(BaseAgent):
                                     severity="medium",
                                     explanation=(f"Location contradiction: {locs_a} vs {locs_b}."),
                                     suggestion=("Determine where this entity currently is."),
+                                    conflict_type="location",
+                                    scope=scope,
                                 )
                             )
 
@@ -677,6 +952,7 @@ class PlotHookAgent(BaseAgent):
             "journal_entry": ("# Journal Entry\n\n{content}\n\n— The journal ends here"),
             "notice": ("# Public Notice\n\n{content}\n\n— Posted for all to see"),
             "rumor": ('# Tavern Gossip\n\n*"{content}"*\n\n— Overheard at the inn'),
+            "campaign_summary": ("# The Story So Far\n\n{content}\n\n— A recap of the campaign to date"),
         }
 
         # Build content from available facts and entities

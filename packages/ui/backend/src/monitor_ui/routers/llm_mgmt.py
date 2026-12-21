@@ -12,6 +12,8 @@ Provider type values follow the canonical names used by LLMProviderType:
 
 from __future__ import annotations
 
+import structlog
+
 import os
 import time
 import uuid
@@ -19,9 +21,46 @@ from contextlib import suppress
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, HTTPException
-from monitor_data.db.postgres import get_postgres_client
+from fastapi import APIRouter, Depends, HTTPException
+
+from monitor_ui.auth import require_admin
+from monitor_ui.config import get_settings
+from monitor_data.db.postgres import (
+    PostgresClient,
+    decrypt_provider_api_key,
+    get_postgres_client,
+    provider_key_encryption_enabled,
+)
+from monitor_data.schemas.llm_config import provider_api_key_from_env
 from pydantic import BaseModel
+
+log = structlog.get_logger()
+
+
+def _require_encryption_for_key_save(api_key: str | None) -> None:
+    """UX-4: refuse to persist key material without encryption outside local mode.
+
+    With ``MONITOR_AUTH_DISABLED=false`` a provider API key may only be
+    saved when ``MONITOR_PROVIDER_KEY_ENCRYPTION_KEY`` is configured (the
+    ``provider_upsert`` path encrypts on write). Local mode keeps the
+    one-time startup warning and may store plaintext. Keyless writes are
+    always allowed.
+    """
+    if not (api_key or "").strip():
+        return
+    if provider_key_encryption_enabled():
+        return
+    if get_settings().monitor_auth_disabled:
+        return
+    raise HTTPException(
+        status_code=503,
+        detail=(
+            "Refusing to save a provider API key: MONITOR_PROVIDER_KEY_ENCRYPTION_KEY "
+            "is unset while authentication is enabled. Generate a Fernet key "
+            '(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"), '
+            "set it in the environment, and retry."
+        ),
+    )
 
 
 def _invalidate_llm_cache() -> None:
@@ -34,9 +73,14 @@ def _invalidate_llm_cache() -> None:
         from monitor_agents.dspy_runtime import clear_bg_registry_cache
 
         clear_bg_registry_cache()
+    # The active embedding and its vector index follow the provider rows.
+    with suppress(Exception):
+        from monitor_data.retrieval import reset_retrieval_service
+
+        reset_retrieval_service()
 
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 # ---------------------------------------------------------------------------
 # Models
@@ -54,6 +98,12 @@ class LLMProvider(BaseModel):
     latency_ms: float | None = None
     is_default: bool = False
     role: str = "standard"
+    # Chat rows: the embedding provider registered for this model.
+    embedding_provider_id: str | None = None
+    # Embedding rows: the measured vector length.
+    embedding_dimension: int | None = None
+    # Default chat rows that are not in use: the "name (model)" answering instead.
+    replaced_by: str | None = None
 
 
 class LLMProviderCreate(BaseModel):
@@ -64,6 +114,7 @@ class LLMProviderCreate(BaseModel):
     base_url: str | None = None
     is_default: bool = False
     role: str = "standard"
+    embedding_provider_id: str | None = None
 
 
 class LLMProviderUpdate(BaseModel):
@@ -73,6 +124,8 @@ class LLMProviderUpdate(BaseModel):
     base_url: str | None = None
     is_default: bool | None = None
     role: str | None = None
+    # "" goes back to the default embedding provider.
+    embedding_provider_id: str | None = None
 
 
 class TestResult(BaseModel):
@@ -207,8 +260,8 @@ def _discover_ollama_model_sync(base_url: str) -> str:
             if models:
                 # reason: ollama /api/tags response shape is JSON-decoded dynamically; models[0] is typed as Any until the response model is declared
                 return models[0]  # type: ignore
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _discover_ollama_model_sync)
+        log.debug("ollama model discovery failed", exc_info=True)
     return "qwen2.5:latest"
 
 
@@ -222,12 +275,28 @@ def _resolve_model(env_var: str, existing: str, fallback: str) -> str:
     return existing or os.getenv(env_var, "").strip() or fallback
 
 
+def _redact_secret(message: str, secret: str | None) -> str:
+    """Strip key material from an error string before it reaches a client.
+
+    UX-4: no response or log derived from this message may contain a key.
+    """
+    if secret and secret in message:
+        return message.replace(secret, "••••••••")
+    return message
+
+
 def _mask_key(key: str | None) -> str | None:
+    """Mask a stored key for API responses: only the last 4 characters.
+
+    Decrypts first so the last-4 shown is the last-4 of the real key even
+    when the row is Fernet ciphertext; the plaintext is never returned.
+    """
     if not key:
         return None
-    if len(key) <= 8:
+    plain = decrypt_provider_api_key(key)
+    if len(plain) <= 8:
         return "••••••••"
-    return key[:4] + "••••••••" + key[-4:]
+    return "••••••••" + plain[-4:]
 
 
 # reason: bare adapter from raw dict[str, Any] (from MongoDB / provider registry) to typed LLMProvider Pydantic model; subscript accesses on `p` can't be narrowed statically
@@ -243,7 +312,51 @@ def _to_response(p: dict) -> LLMProvider:  # type: ignore
         latency_ms=p.get("latency_ms"),
         is_default=p.get("is_default", False),
         role=p.get("role", "standard"),
+        embedding_provider_id=p.get("embedding_provider_id"),
+        embedding_dimension=p.get("embedding_dimension"),
     )
+
+
+def _replaced_defaults(rows: list[dict[str, Any]]) -> dict[str, str]:
+    """Default chat providers another model answers for: ``{id: "name (model)"}``."""
+    from monitor_agents.llm_registry import LLMRegistry
+
+    try:
+        stand_ins = LLMRegistry.stand_ins(rows)
+    except ValueError:  # a row with an unknown provider type or role must still be listed
+        log.warning("could not work out which models answer", exc_info=True)
+        return {}
+    return {provider_id: f"{row['name']} ({row['model']})" for provider_id, row in stand_ins.items()}
+
+
+async def _require_embedding_provider(postgres: PostgresClient, provider_id: str | None) -> None:
+    """422 unless ``provider_id`` is empty or names an embedding provider."""
+    if not provider_id:
+        return
+    row = await postgres.provider_get(provider_id)
+    if not row or row.get("role") != "embedding":
+        raise HTTPException(status_code=422, detail="embedding_provider_id must be a provider with role 'embedding'")
+
+
+async def _measured_dimension(row: dict[str, Any]) -> int | None:
+    """Vector length of an embedding row, or None if its model does not answer.
+
+    A row can be saved before its model is reachable; the dimension is then
+    measured when the model is first used.
+    """
+    from monitor_data.retrieval.embedder import measure_embedding_dimension
+    from monitor_data.retrieval.errors import EmbedderProviderError
+
+    try:
+        return await measure_embedding_dimension(row)
+    except EmbedderProviderError as exc:
+        log.warning("embedding_dimension_not_measured", provider=row["provider"], model=row["model"], error=str(exc))
+        return None
+
+
+async def _registered_with(postgres: PostgresClient, embedding_id: str) -> list[str]:
+    """Names of the chat providers that use this embedding provider."""
+    return [r["name"] for r in await postgres.providers_list() if r.get("embedding_provider_id") == embedding_id]
 
 
 # ---------------------------------------------------------------------------
@@ -557,6 +670,20 @@ async def _maybe_seed_from_env() -> None:
         with suppress(Exception):
             await postgres.provider_delete("zai-default")
 
+    # UX-4: never seed key material as plaintext outside local mode —
+    # profiles are still created (so the admin can fill them in after
+    # setting MONITOR_PROVIDER_KEY_ENCRYPTION_KEY), just without keys.
+    if not provider_key_encryption_enabled() and not get_settings().monitor_auth_disabled:
+        for profile in builtin_profiles:
+            profile["api_key"] = ""
+        log.warning(
+            "provider_key_seed_withheld",
+            detail=(
+                "MONITOR_PROVIDER_KEY_ENCRYPTION_KEY is unset with auth enabled; "
+                "built-in provider profiles were seeded WITHOUT their API keys."
+            ),
+        )
+
     for profile in builtin_profiles:
         with suppress(Exception):
             await postgres.provider_upsert(profile)
@@ -582,19 +709,19 @@ async def list_providers() -> list[LLMProvider]:
     await _maybe_seed_from_env()
     postgres = get_postgres_client()
     rows = await postgres.providers_list()
-    return [_to_response(r) for r in rows]
+    replaced = _replaced_defaults(rows)
+    return [_to_response(r).model_copy(update={"replaced_by": replaced.get(r["id"])}) for r in rows]
 
 
 @router.post("/providers", response_model=LLMProvider, status_code=201)
 async def add_provider(body: LLMProviderCreate) -> LLMProvider:
     postgres = get_postgres_client()
+    await _require_embedding_provider(postgres, body.embedding_provider_id)
     pid = str(uuid.uuid4())
     if body.is_default:
-        # Clear is_default on all existing rows first
-        existing = await postgres.providers_list()
-        for p in existing:
-            if p.get("is_default"):
-                await postgres.provider_upsert({**p, "is_default": False})
+        # One default per tier: clear the flag only on rows of the same role.
+        # Clearing every row left the other tiers with no default provider.
+        await postgres.unset_role_default(body.role)
     new_provider: dict[str, Any] = {
         "id": pid,
         "name": body.name,
@@ -607,7 +734,11 @@ async def add_provider(body: LLMProviderCreate) -> LLMProvider:
         "status": "unconfigured",
         "latency_ms": None,
         "is_default": body.is_default,
+        "embedding_provider_id": body.embedding_provider_id or None,
     }
+    _require_encryption_for_key_save(new_provider["api_key"])
+    if body.role == "embedding":
+        new_provider["embedding_dimension"] = await _measured_dimension(new_provider)
     await postgres.provider_upsert(new_provider)
     _invalidate_llm_cache()
     return _to_response(new_provider)
@@ -624,11 +755,21 @@ async def update_provider(provider_id: str, body: LLMProviderUpdate) -> LLMProvi
     # merging "" used to silently destroy stored credentials (T-049).
     if not str(update.get("api_key") or "").strip():
         update.pop("api_key", None)
-    if update.get("is_default"):
-        await postgres.provider_set_default(provider_id)
-        existing["is_default"] = True
-        update.pop("is_default", None)
+    _require_encryption_for_key_save(update.get("api_key"))
+    await _require_embedding_provider(postgres, update.get("embedding_provider_id"))
     merged = {**existing, **update}
+    merged["embedding_provider_id"] = merged.get("embedding_provider_id") or None
+    if existing.get("role") == "embedding" and merged["role"] != "embedding":
+        if users := await _registered_with(postgres, provider_id):
+            raise HTTPException(status_code=409, detail=f"Used as the embedding of: {', '.join(users)}")
+    if merged.get("role") == "embedding" and (
+        not existing.get("embedding_dimension") or merged["model"] != existing["model"]
+    ):
+        merged["embedding_dimension"] = await _measured_dimension(merged)
+    if update.get("is_default"):
+        # One default per tier (see add_provider); the role may change in this
+        # same update, so clear within the role the row ends up in.
+        await postgres.unset_role_default(str(merged.get("role") or "standard"), except_id=provider_id)
     await postgres.provider_upsert(merged)
     _invalidate_llm_cache()
     return _to_response(merged)
@@ -637,6 +778,8 @@ async def update_provider(provider_id: str, body: LLMProviderUpdate) -> LLMProvi
 @router.delete("/providers/{provider_id}", status_code=204)
 async def delete_provider(provider_id: str) -> None:
     postgres = get_postgres_client()
+    if users := await _registered_with(postgres, provider_id):
+        raise HTTPException(status_code=409, detail=f"Used as the embedding of: {', '.join(users)}")
     await postgres.provider_delete(provider_id)
     _invalidate_llm_cache()
 
@@ -674,7 +817,9 @@ async def duplicate_provider(provider_id: str, body: DuplicateProviderBody | Non
         "status": "unconfigured",
         "latency_ms": None,
         "is_default": False,
+        "embedding_provider_id": source.get("embedding_provider_id"),
     }
+    _require_encryption_for_key_save(new_provider["api_key"])
     await postgres.provider_upsert(new_provider)
     _invalidate_llm_cache()
     return _to_response(new_provider)
@@ -717,13 +862,26 @@ async def test_provider(provider_id: str) -> TestResult:
     if not p:
         raise HTTPException(status_code=404, detail="Provider not found")
 
-    api_key = p.get("api_key") or ""
     provider = p["provider"]
+    # The same key the game will use: the row's, or the one in the environment.
+    api_key = p.get("api_key") or provider_api_key_from_env(provider)
     model = p["model"]
     base_url = p.get("base_url") or ""
 
     t0 = time.monotonic()
     try:
+        if p.get("role") == "embedding":
+            # An embedding model does not chat; asking for a vector is the test.
+            from monitor_data.retrieval.embedder import measure_embedding_dimension
+
+            dimension = await measure_embedding_dimension(p)
+            latency = (time.monotonic() - t0) * 1000
+            await postgres.provider_upsert(
+                {**p, "status": "connected", "latency_ms": int(latency), "embedding_dimension": dimension}
+            )
+            _invalidate_llm_cache()
+            return TestResult(ok=True, latency_ms=latency, model_response=f"{dimension}-dimensional vector")
+
         if provider == "anthropic":
             async with httpx.AsyncClient(timeout=15) as client:
                 resp = await client.post(
@@ -791,8 +949,10 @@ async def test_provider(provider_id: str) -> TestResult:
             normalized_model = model if model.startswith("models/") else f"models/{model}"
             async with httpx.AsyncClient(timeout=15) as client:
                 resp = await client.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/{normalized_model}:generateContent?key={api_key}",
-                    headers={"Content-Type": "application/json"},
+                    # Key travels in a header, never the URL: httpx exception
+                    # messages echo the URL, and this response returns them.
+                    f"https://generativelanguage.googleapis.com/v1beta/{normalized_model}:generateContent",
+                    headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                     json={"contents": [{"parts": [{"text": "ping"}]}]},
                 )
                 resp.raise_for_status()
@@ -942,10 +1102,11 @@ async def test_provider(provider_id: str) -> TestResult:
         else:
             return TestResult(ok=False, error=f"Test not implemented for {provider}")
 
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in test_provider)
         with suppress(Exception):
             await postgres.provider_upsert({**p, "status": "error", "latency_ms": None})
-        return TestResult(ok=False, error=str(exc))
+        # UX-4: an upstream error must never echo key material to the client.
+        return TestResult(ok=False, error=_redact_secret(str(exc), api_key))
     finally:
         _invalidate_llm_cache()
 
@@ -1035,7 +1196,10 @@ async def list_models(provider: str) -> list[str]:
 
         elif provider == "google_ai_studio" and api_key:
             async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}")
+                resp = await client.get(
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    headers={"x-goog-api-key": api_key},
+                )
                 if resp.status_code == 200:
                     data = resp.json().get("models", [])
                     return [
@@ -1094,7 +1258,7 @@ async def list_models(provider: str) -> list[str]:
                     data = resp.json().get("data", [])
                     return sorted([m["id"] for m in data], reverse=True)
 
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in list_models)
+        log.debug("LLM provider model listing failed", exc_info=True)
 
     return AVAILABLE_MODELS.get(provider, [])

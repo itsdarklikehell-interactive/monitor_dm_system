@@ -2,12 +2,18 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { useQuery } from "@tanstack/react-query";
-import { Loader2, Plus } from "lucide-react";
-import { entitiesApi, universesApi, chatApi } from "@/lib/api";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Loader2, Plus, Zap } from "lucide-react";
+import { characterTemplatesApi, entitiesApi, universesApi, chatApi } from "@/lib/api";
 import { useSystems } from "@/hooks/use-systems";
 import { PLAY_KEYS, UNIVERSE_KEYS } from "@/lib/query-keys";
-import type { Character, PlaytestBenchmark, StandaloneCharacter } from "@/lib/types";
+import type {
+  Character,
+  CharacterTemplate,
+  PlaytestBenchmark,
+  StandaloneCharacter,
+} from "@/lib/types";
+import { TemplateEditor } from "@/components/play/TemplateEditor";
 import { cn } from "@/lib/utils";
 
 const TONES = ["dramatic", "grim", "horror", "heroic", "mystery", "adventure"] as const;
@@ -54,6 +60,8 @@ export interface SetupPanelProps {
   initialMultiverseId?: string | null;
   initialUniverseId?: string | null;
   onCreate: (payload: SetupPayload) => void;
+  /** One-click Quick start (UX-6): create with defaults, skip this form. */
+  onQuickStart?: () => void;
 }
 
 export function SetupPanel({
@@ -61,6 +69,7 @@ export function SetupPanel({
   initialMultiverseId,
   initialUniverseId,
   onCreate,
+  onQuickStart,
 }: SetupPanelProps) {
   const [title, setTitle] = useState("New Story");
   const [storyPremise, setStoryPremise] = useState("");
@@ -74,7 +83,10 @@ export function SetupPanel({
   const [selectedSystemId, setSelectedSystemId] = useState<string>("");
   const [selectedCharacterId, setSelectedCharacterId] = useState<string>("");
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>("");
-  const [selectedBenchmarkId, setSelectedBenchmarkId] = useState<string>("");
+  const [showTemplateEditor, setShowTemplateEditor] = useState(false);
+  const [editingTemplate, setEditingTemplate] = useState<CharacterTemplate | undefined>();
+  const queryClient = useQueryClient();
+  const [selectedBenchmarkId] = useState<string>("");
 
   const { data: multiverses = [], isLoading: multiversesLoading } = useQuery({
     queryKey: UNIVERSE_KEYS.multiverses,
@@ -89,7 +101,7 @@ export function SetupPanel({
 
   const { data: systems = [], isLoading: systemsLoading } = useSystems();
 
-  const { data: benchmarks = [], isLoading: benchmarksLoading } = useQuery<PlaytestBenchmark[]>({
+  const { data: benchmarks = [] } = useQuery<PlaytestBenchmark[]>({
     queryKey: PLAY_KEYS.benchmarks,
     queryFn: chatApi.listBenchmarks,
   });
@@ -103,6 +115,13 @@ export function SetupPanel({
   const { data: personas = [], isLoading: personasLoading } = useQuery<StandaloneCharacter[]>({
     queryKey: PLAY_KEYS.personas,
     queryFn: () => entitiesApi.listStandaloneCharacters({ limit: 100 }),
+  });
+
+  // G-6 — portable character templates. They live in the same collection as
+  // personas, so a template can seed Session Zero exactly like a persona does.
+  const { data: templates = [], isLoading: templatesLoading } = useQuery<CharacterTemplate[]>({
+    queryKey: PLAY_KEYS.characterTemplates,
+    queryFn: async () => (await characterTemplatesApi.list({ limit: 100 })).templates,
   });
 
   useEffect(() => {
@@ -140,6 +159,10 @@ export function SetupPanel({
   const selectedSystem = systems.find((s) => s.id === selectedSystemId);
   const selectedCharacter = characters.find((c) => c.id === selectedCharacterId);
   const selectedPersona = personas.find((p) => p.id === selectedPersonaId);
+  const selectedTemplate = templates.find((t) => t.template_id === selectedPersonaId);
+  const selectedVoice = selectedPersona?.voice ?? selectedTemplate?.voice ?? "";
+  const selectedBeatCount =
+    selectedPersona?.backstory_beats?.length ?? selectedTemplate?.backstory_beats.length ?? 0;
   const selectedBenchmark = benchmarks.find((b) => b.benchmark_id === selectedBenchmarkId);
 
   useEffect(() => {
@@ -173,12 +196,31 @@ export function SetupPanel({
   return (
     <div className="glass rounded-2xl border border-cyan-500/15 p-5 space-y-5">
       <div>
-        <p className="section-label">P-18 / P-19</p>
+        <p className="section-label">Setup</p>
         <h2 className="text-lg font-semibold text-slate-100 mt-1">Start a playable session</h2>
         <p className="text-sm text-slate-500 mt-1 leading-relaxed">
-          Choose a setting (`Multiverse`), a persistent timeline (`Universe`), and who is speaking. Then continue setup and play through chat with MONITOR.
+          Choose a setting, the world timeline you will play in, and who is speaking. Then continue setup and play through chat with MONITOR.
         </p>
       </div>
+
+      {onQuickStart && (
+        <div className="space-y-2">
+          <button
+            type="button"
+            onClick={onQuickStart}
+            disabled={isPending}
+            data-testid="quick-start"
+            className="btn-cyber w-full justify-center"
+            title="One click — first world, default tone and system, straight into play"
+          >
+            <Zap className="w-4 h-4" />
+            Quick start — jump in with defaults
+          </button>
+          <p className="text-[10px] text-slate-600 text-center">
+            Or fill in the details below for a custom session.
+          </p>
+        </div>
+      )}
 
       <div className="rounded-xl border border-cyan-500/20 bg-cyan-500/5 px-4 py-3 text-xs text-cyan-100 space-y-1.5">
         <div className="font-medium text-cyan-300">Benchmark testbed moved to Settings</div>
@@ -377,7 +419,7 @@ export function SetupPanel({
           className="input-cyber w-full"
           value={selectedPersonaId}
           onChange={(e) => setSelectedPersonaId(e.target.value)}
-          disabled={personasLoading || !!selectedCharacterId}
+          disabled={personasLoading || templatesLoading || !!selectedCharacterId}
         >
           <option value="">Create a new character in Session Zero</option>
           {personas.map((persona) => (
@@ -385,7 +427,34 @@ export function SetupPanel({
               {persona.name}
             </option>
           ))}
+          {templates.map((template) => (
+            <option key={template.template_id} value={template.template_id}>
+              {template.name} (template)
+            </option>
+          ))}
         </select>
+        <button
+          type="button"
+          onClick={() => { setEditingTemplate(undefined); setShowTemplateEditor(true); }}
+          className="text-[10px] text-slate-500 hover:text-cyan-300 transition-colors flex items-center gap-1 self-start"
+        >
+          <Plus className="w-3 h-3" />
+          New character template
+        </button>
+        {selectedTemplate && (
+          <button type="button" onClick={() => { setEditingTemplate(selectedTemplate); setShowTemplateEditor(true); }} className="text-[10px] text-slate-500 hover:text-cyan-300">
+            Edit selected template
+          </button>
+        )}
+        {(selectedVoice || selectedBeatCount > 0) && (
+          <p className="text-[10px] text-slate-500" data-testid="persona-template-summary">
+            {selectedVoice ? `Voice: ${selectedVoice}` : ""}
+            {selectedVoice && selectedBeatCount > 0 ? " · " : ""}
+            {selectedBeatCount > 0
+              ? `${selectedBeatCount} backstory beat${selectedBeatCount === 1 ? "" : "s"}`
+              : ""}
+          </p>
+        )}
         {selectedCharacterId ? (
           <p className="text-[10px] text-slate-500">
             A Controlled PC is already selected above and starts play immediately — clear it to play as a persona instead.
@@ -467,6 +536,21 @@ export function SetupPanel({
           Manage Worlds
         </Link>
       </div>
+
+      {showTemplateEditor && (
+        <TemplateEditor
+          template={editingTemplate}
+          onDeleted={(id) => {
+            queryClient.invalidateQueries({ queryKey: PLAY_KEYS.characterTemplates });
+            setSelectedPersonaId((current) => current === id ? "" : current);
+          }}
+          onClose={() => setShowTemplateEditor(false)}
+          onCreated={(template) => {
+            queryClient.invalidateQueries({ queryKey: PLAY_KEYS.characterTemplates });
+            setSelectedPersonaId(template.template_id);
+          }}
+        />
+      )}
     </div>
   );
 }

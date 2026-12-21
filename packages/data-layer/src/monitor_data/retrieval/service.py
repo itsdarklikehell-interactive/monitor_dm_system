@@ -22,6 +22,12 @@ import logging
 import math
 from typing import Any
 
+from monitor_data.db.embedding_index import (
+    META_KEY_PREFIX,
+    ActiveEmbedding,
+    physical_collection,
+    reset_embedding_index_cache,
+)
 from monitor_data.db.postgres import PostgresClient
 from monitor_data.retrieval.config import RetrievalConfig
 from monitor_data.retrieval.contracts import (
@@ -31,12 +37,10 @@ from monitor_data.retrieval.contracts import (
     Scored,
 )
 from monitor_data.retrieval.embedder import Embedder
+from monitor_data.retrieval.embedding_health import EmbeddingHealthStatus
 from monitor_data.retrieval.pair_llm import PairLLM
 
 logger = logging.getLogger(__name__)
-
-# system_config key prefix for per-collection embedding-model metadata.
-_META_KEY_PREFIX = "retrieval_meta:"
 
 # Cap on cached candidate-vector sets (keyed by stable candidate lists in
 # ``nearest``). Bounded by (game systems × candidate slots) in practice.
@@ -112,6 +116,15 @@ class RetrievalService:
     async def dimension(self) -> int:
         return (await self._cfg()).embedding_dimension
 
+    async def active_embedding(self) -> ActiveEmbedding:
+        """The active embedding model; it decides which vector index is used."""
+        cfg = await self._cfg()
+        return ActiveEmbedding(cfg.embedding_provider, cfg.embedding_model, cfg.embedding_dimension)
+
+    async def embedding_health(self, *, force: bool = False) -> EmbeddingHealthStatus:
+        """Whether the active embedding model answers with the registered width."""
+        return await (await self._embedder_inst()).health(force=force)
+
     # ------------------------------------------------------------------
     # Embedding — through the single Embedder
     # ------------------------------------------------------------------
@@ -159,7 +172,7 @@ class RetrievalService:
         # Create if missing.
         try:
             info = await client.get_collection(collection)
-        except Exception:
+        except Exception:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in ensure_collection)
             await qdrant.ensure_collection(collection)
             info = await client.get_collection(collection)
 
@@ -273,7 +286,7 @@ class RetrievalService:
             try:
                 if pair_llm:
                     embed_input = await _hyde_rewrite(pair_llm, query)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in retrieve)
                 logger.info("retrieve.hyde_failed (%s); using raw query", exc)
                 embed_input = query
 
@@ -290,7 +303,7 @@ class RetrievalService:
             try:
                 if pair_llm:
                     hits = await _llm_rerank(pair_llm, query, hits, top_k=limit)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in retrieve)
                 logger.info("retrieve.rerank_failed (%s); using vector order", exc)
                 hits = hits[:limit]
         else:
@@ -370,12 +383,18 @@ class RetrievalService:
     # Meta store — per-collection embedding model, kept in system_config
     # ------------------------------------------------------------------
 
+    @staticmethod
+    async def _physical(collection: str) -> str:
+        from monitor_data.db.qdrant import get_qdrant_client
+
+        return await physical_collection(collection, get_qdrant_client().get_client())
+
     async def _get_meta(self, collection: str) -> dict[str, Any] | None:
         try:
             pg = PostgresClient()
-            raw = await pg.config_get(f"{_META_KEY_PREFIX}{collection}")
+            raw = await pg.config_get(f"{META_KEY_PREFIX}{await self._physical(collection)}")
             return json.loads(raw) if raw else None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _get_meta)
             logger.debug("retrieval: could not read meta for '%s': %s", collection, exc)
             return None
 
@@ -383,10 +402,10 @@ class RetrievalService:
         try:
             pg = PostgresClient()
             await pg.config_set(
-                f"{_META_KEY_PREFIX}{collection}",
+                f"{META_KEY_PREFIX}{await self._physical(collection)}",
                 json.dumps({"model": model, "dimension": dimension}),
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _set_meta)
             logger.warning("retrieval: could not record meta for '%s': %s", collection, exc)
 
 
@@ -469,7 +488,7 @@ def _collection_dim(info: Any) -> int | None:
         if isinstance(vectors, dict) and vectors:
             first = next(iter(vectors.values()))
             return int(getattr(first, "size", 0)) or None
-    except Exception:
+    except Exception:  # noqa: BLE001  # reason: falls back to `None` on failure (in _collection_dim)
         return None
     return None
 
@@ -493,3 +512,4 @@ def reset_retrieval_service() -> None:
     """Drop the singleton (tests + config reloads)."""
     global _SERVICE
     _SERVICE = None
+    reset_embedding_index_cache()

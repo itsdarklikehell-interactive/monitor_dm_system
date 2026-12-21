@@ -10,13 +10,22 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from langgraph.checkpoint.mongodb import MongoDBSaver
 from monitor_agents.loops.story_loop import StoryState, build_story_graph
 from monitor_data.config import settings
+from monitor_data.db.postgres import PostgresClient
+from monitor_ui.auth import Principal, get_current_user, get_postgres
+from monitor_ui.ownership import (
+    owned_world_ids,
+    require_scene_owner,
+    require_story_owner,
+    require_universe_owner,
+    resource_route_guard,
+)
 from pydantic import BaseModel
 
 from .chat_schemas import StoryPatch, StoryResponse
@@ -24,10 +33,10 @@ from .ingest_shared import db_op
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(resource_route_guard)])
 
 # Mounted at /api (not /api/stories) for scene-scoped routes.
-scenes_router = APIRouter()
+scenes_router = APIRouter(dependencies=[Depends(resource_route_guard)])
 
 
 # ─── Browse schemas (T-072) ───────────────────────────────────
@@ -86,7 +95,49 @@ class ThreadOut(BaseModel):
     status: str
     urgency: str | None = None
     priority: str | None = None
+    gm_notes: str = ""
     source: str = "graph"  # "graph" | "checkpoint"
+
+
+class ThreadActionRequest(BaseModel):
+    """CF-3 action for a graph-tracked plot thread."""
+
+    action: Literal["resolve", "dismiss", "note"]
+    note: str | None = None
+
+
+class ArcRecapRequest(BaseModel):
+    """CF-12: refresh options for a story's campaign-level arc recap."""
+
+    detail: Literal["short", "standard", "detailed"] = "standard"
+
+
+class ArcRecapOut(BaseModel):
+    """CF-12: a story's persisted campaign arc recap (one per story)."""
+
+    story_id: UUID
+    universe_id: UUID | None = None
+    recap: str
+    detail: str
+    scene_count: int = 0
+    scenes_watermark: str = ""
+    last_scene_id: UUID | None = None
+    generated_at: str
+    persisted: bool = True
+
+
+def _arc_recap_out(recap: Any) -> ArcRecapOut:
+    return ArcRecapOut(
+        story_id=recap.story_id,
+        universe_id=recap.universe_id,
+        recap=recap.recap_markdown,
+        detail=getattr(recap.detail, "value", str(recap.detail)),
+        scene_count=recap.scene_count,
+        scenes_watermark=recap.scenes_watermark,
+        last_scene_id=recap.last_scene_id,
+        generated_at=_iso(recap.generated_at) or "",
+        persisted=True,
+    )
 
 
 def _iso(value: Any) -> str | None:
@@ -104,14 +155,23 @@ async def list_stories(
     status: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
 ) -> StoryListOut:
-    """List stories, optionally filtered to one universe."""
+    """List the caller's stories, optionally filtered to one OWNED universe."""
     from monitor_data.schemas.stories import StoryFilter, StoryStatus
     from monitor_data.tools.neo4j_tools import neo4j_list_stories
+
+    if universe_id:
+        await require_universe_owner(db, principal, universe_id)
+    owned = await owned_world_ids(db, principal)
+    if owned is not None and not owned:
+        return StoryListOut(stories=[], total=0)
 
     with db_op("Story database unavailable"):
         params = StoryFilter(
             universe_id=UUID(universe_id) if universe_id else None,
+            universe_ids=[UUID(i) for i in owned] if owned is not None else None,
             status=StoryStatus(status) if status else None,
             limit=max(1, min(limit, 500)),
             offset=max(0, offset),
@@ -137,7 +197,13 @@ async def list_stories(
 
 
 @router.get("/{story_id}/scenes", response_model=list[SceneSummaryOut])
-async def list_story_scenes(story_id: UUID, limit: int = 200) -> list[SceneSummaryOut]:
+async def list_story_scenes(
+    story_id: UUID,
+    limit: int = 200,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> list[SceneSummaryOut]:
+    await require_story_owner(db, principal, story_id)
     """Scene timeline for a story (oldest first), without turn bodies."""
     from monitor_data.schemas.scenes import SceneFilter
     from monitor_data.tools.mongodb_tools import mongodb_list_scenes
@@ -171,7 +237,13 @@ async def list_story_scenes(story_id: UUID, limit: int = 200) -> list[SceneSumma
 
 
 @router.get("/{story_id}/threads", response_model=list[ThreadOut])
-async def list_story_threads(story_id: UUID, only_open: bool = True) -> list[ThreadOut]:
+async def list_story_threads(
+    story_id: UUID,
+    only_open: bool = True,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> list[ThreadOut]:
+    await require_story_owner(db, principal, story_id)
     """Plot threads for a story: graph-tracked threads, falling back to the
     StoryLoop checkpoint's active/completed thread labels."""
     threads: list[ThreadOut] = []
@@ -192,10 +264,11 @@ async def list_story_threads(story_id: UUID, only_open: bool = True) -> list[Thr
                     status=status,
                     urgency=getattr(t.urgency, "value", str(t.urgency)),
                     priority=getattr(t.priority, "value", str(t.priority)),
+                    gm_notes=t.gm_notes,
                     source="graph",
                 )
             )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in list_story_threads)
         logger.warning("plot-thread lookup failed for %s: %s", story_id, exc)
 
     if not threads:
@@ -209,10 +282,81 @@ async def list_story_threads(story_id: UUID, only_open: bool = True) -> list[Thr
     return threads
 
 
+@router.get("/{story_id}/arc-recap", response_model=ArcRecapOut)
+async def get_arc_recap(
+    story_id: UUID,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> ArcRecapOut:
+    """CF-12: persisted campaign (story-arc) recap read.
+
+    Returns the stored arc recap without regenerating it — same contract as
+    CF-2's session recap ({"persisted": true}). 404 when the story has no
+    persisted recap yet; use POST to generate one.
+    """
+    await require_story_owner(db, principal, story_id)
+    from monitor_data.tools.mongodb_tools import mongodb_get_arc_recap
+
+    with db_op("Arc recap database unavailable"):
+        recap = mongodb_get_arc_recap(story_id)
+    if recap is None:
+        raise HTTPException(status_code=404, detail="No arc recap generated yet for this story")
+    return _arc_recap_out(recap)
+
+
+@router.post("/{story_id}/arc-recap", response_model=ArcRecapOut)
+async def refresh_arc_recap(
+    story_id: UUID,
+    body: ArcRecapRequest | None = None,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> ArcRecapOut:
+    """CF-12: generate/refresh the campaign arc recap across all scenes of the story.
+
+    Manual refresh on demand; session wrap-up also auto-refreshes it. Covers
+    every scene, stays consistent with canon (accepted proposals only), and
+    is persisted with generated_at plus a scene watermark.
+    """
+    await require_story_owner(db, principal, story_id)
+    from monitor_data.tools.neo4j_tools import neo4j_get_story
+
+    with db_op("Story database unavailable"):
+        story = neo4j_get_story(story_id)
+    if story is None:
+        raise HTTPException(status_code=404, detail="Story not found")
+
+    detail = body.detail if body else "standard"
+    from monitor_agents.recap.agent import RecapAgent
+
+    agent = RecapAgent()
+    try:
+        recap = await agent.generate_arc_recap(
+            story_id=story_id,
+            universe_id=story.universe_id,
+            detail=detail,
+        )
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in refresh_arc_recap)
+        logger.warning("Arc recap generation failed (story=%s): %s", story_id, exc)
+        raise HTTPException(status_code=503, detail=f"Arc recap generation failed: {exc}") from exc
+    if recap is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Nothing to recap yet — the campaign has no scenes or canon",
+        )
+    return _arc_recap_out(recap)
+
+
 @scenes_router.get("/scenes/{scene_id}/turns", response_model=list[TurnOut])
-async def get_scene_turns(scene_id: UUID, limit: int = 30) -> list[TurnOut]:
+async def get_scene_turns(
+    scene_id: UUID,
+    limit: int = 30,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> list[TurnOut]:
     """Most recent turns of a scene, oldest first (transcript order)."""
     from monitor_data.tools.mongodb_tools import mongodb_get_recent_turns
+
+    await require_scene_owner(db, principal, scene_id)
 
     with db_op("Scene database unavailable"):
         turns = mongodb_get_recent_turns(scene_id, limit=max(1, min(limit, 50)))
@@ -244,13 +388,16 @@ async def get_story_state(story_id: UUID) -> StoryState | None:
                 # Handle cases where in_game_time might be stored as string in some checkpointers
                 vals = dict(current.values)
                 return StoryState(**vals)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in get_story_state)
         logger.warning("Failed to load story state for %s: %s", story_id, exc)
     return None
 
 
 @router.get("/{story_id}", response_model=StoryResponse)
-async def get_story(story_id: UUID) -> StoryResponse:
+async def get_story(
+    story_id: UUID, principal: Principal = Depends(get_current_user), db: PostgresClient = Depends(get_postgres)
+) -> StoryResponse:
+    await require_story_owner(db, principal, story_id)
     """Get the current narrative state of a story arc.
 
     Stories that exist in Neo4j but have not run a StoryLoop turn yet have no
@@ -265,7 +412,7 @@ async def get_story(story_id: UUID) -> StoryResponse:
 
         try:
             record = neo4j_get_story(story_id)
-        except Exception:
+        except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure (in get_story)
             record = None
         if record is None:
             raise HTTPException(status_code=404, detail="Story not found")
@@ -299,7 +446,13 @@ async def get_story(story_id: UUID) -> StoryResponse:
 
 
 @router.patch("/{story_id}", response_model=StoryResponse)
-async def patch_story(story_id: UUID, body: StoryPatch) -> StoryResponse:
+async def patch_story(
+    story_id: UUID,
+    body: StoryPatch,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> StoryResponse:
+    await require_story_owner(db, principal, story_id)
     """
     Override story state fields (DM override).
 
@@ -348,4 +501,51 @@ async def patch_story(story_id: UUID, body: StoryPatch) -> StoryResponse:
         in_game_time=final_state.in_game_time.isoformat(),
         world_ticks=final_state.world_ticks,
         scenes_completed=final_state.scenes_completed,
+    )
+
+
+@router.patch("/{story_id}/threads/{thread_id}", response_model=ThreadOut)
+async def update_story_thread(
+    story_id: UUID,
+    thread_id: UUID,
+    body: ThreadActionRequest,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> ThreadOut:
+    """CF-3: resolve, dismiss, or annotate a graph-tracked plot thread."""
+    await require_story_owner(db, principal, story_id)
+    from monitor_data.schemas.base import PlotThreadStatus
+    from monitor_data.schemas.story_outlines import PlotThreadUpdate
+    from monitor_data.tools.neo4j_tools import neo4j_get_plot_thread, neo4j_update_plot_thread
+
+    with db_op("Plot-thread database unavailable"):
+        existing = neo4j_get_plot_thread(thread_id)
+        if existing is None or existing.story_id != story_id:
+            raise HTTPException(status_code=404, detail="Plot thread not found")
+
+        updates: dict[str, Any] = {}
+        if body.action == "resolve":
+            updates["status"] = PlotThreadStatus.RESOLVED
+        elif body.action == "dismiss":
+            updates["status"] = PlotThreadStatus.ABANDONED
+        if body.note is not None:
+            updates["gm_notes"] = body.note
+
+        if not updates:
+            raise HTTPException(status_code=400, detail="No thread update supplied")
+
+        try:
+            updated = neo4j_update_plot_thread(thread_id, PlotThreadUpdate(**updates))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return ThreadOut(
+        id=str(updated.id),
+        title=updated.title,
+        thread_type=getattr(updated.thread_type, "value", str(updated.thread_type)),
+        status=getattr(updated.status, "value", str(updated.status)),
+        urgency=getattr(updated.urgency, "value", str(updated.urgency)),
+        priority=getattr(updated.priority, "value", str(updated.priority)),
+        gm_notes=updated.gm_notes,
+        source="graph",
     )

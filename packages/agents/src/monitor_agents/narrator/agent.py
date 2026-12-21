@@ -18,6 +18,7 @@ Single-phase approach:
 from __future__ import annotations
 
 import json
+import os
 import re
 import typing
 from typing import Any
@@ -25,6 +26,7 @@ from uuid import UUID, uuid4
 
 import structlog
 from monitor_data.schemas.base import Speaker
+from monitor_data.usage import QuotaExceededError
 
 from monitor_agents.base import BaseAgent
 from monitor_agents.dspy_runtime import resolve_dynamic_role
@@ -217,9 +219,28 @@ async def apply_npc_emotion_updates(state: Any, predicted: dict[str, str]) -> in
                 NPCProfileUpdate(**update_params),
             )
             writes += 1
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in apply_npc_emotion_updates)
             logger.debug("apply_npc_emotion_updates: write failed for %s: %s", entity_id, exc)
     return writes
+
+
+def _cast_block(cast_like: Any) -> str:
+    """Render the CAST block (who is who + agency rule) for the prompt.
+
+    Accepts a ``monitor_agents.cast.Cast``, its ``model_dump()`` dict, or
+    anything else (returns ""). The block always carries the agency rule so
+    the rule travels with the roster it governs (Phase 4 Task 2).
+    """
+    if not cast_like:
+        return ""
+    from monitor_agents.cast import Cast
+
+    try:
+        cast = cast_like if isinstance(cast_like, Cast) else Cast.model_validate(cast_like)
+    except Exception:  # noqa: BLE001  # reason: malformed cast degrades to no block (in _cast_block)
+        logger.debug("cast block render failed: unparseable cast", exc_info=True)
+        return ""
+    return cast.to_prompt_block()
 
 
 def _npc_state_block(
@@ -227,28 +248,77 @@ def _npc_state_block(
     *,
     universe_id: str | None,
     player_id: str | None,
+    npc_memories: Any = None,
+    npc_facts: Any = None,
+    npc_intents: Any = None,
     cap: int = 4,
     max_chars: int = 200,
 ) -> str:
     """Render per-NPC emotion + relationship + speech_style as a narrator block.
 
-    Empty when no NPC has emotion/relationship in the active universe+player
+    Phase 4 (Tasks 7-9) adds, per NPC:
+    - ``intent`` — the one-line beat intent the narrator may not contradict,
+    - ``recalls`` — the NPC's top memories relevant to the current action,
+    - ``knows`` — only facts the NPC witnessed, was told, or that are common
+      knowledge (already filtered by the caller via ``cast.fact_visible_to``).
+
+    Empty when no NPC has anything to render in the active universe+player
     partition. Capped at `cap` NPCs and `max_chars` chars per field.
     """
     if not isinstance(npc_profiles, dict) or not npc_profiles:
-        return ""
-    rows: list[str] = []
-    for profile in list(npc_profiles.values())[:cap]:
-        if not isinstance(profile, dict):
+        if not npc_memories and not npc_facts and not npc_intents:
+            return ""
+
+    def _extras(raw: Any) -> dict[str, dict[str, Any]]:
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    mem_map = _extras(npc_memories)
+    fact_map = _extras(npc_facts)
+    intent_map: dict[str, str] = {}
+    intent_names: dict[str, str] = {}
+    for item in npc_intents or []:
+        if not isinstance(item, dict) or not item.get("intent"):
             continue
-        name = str(profile.get("name") or "(unnamed)")[:max_chars].strip()
+        key = str(item.get("entity_id") or "")
+        intent_map[key] = str(item.get("intent") or "")[:max_chars].strip()
+        intent_names[key] = str(item.get("name") or "")
+
+    def _memories_for(key: str) -> list[str]:
+        entry = mem_map.get(key) or {}
+        raw = entry.get("memories") if isinstance(entry, dict) else entry
+        return [str(m)[:max_chars].strip() for m in (raw or []) if str(m).strip()][:3]
+
+    def _facts_for(key: str) -> list[str]:
+        entry = fact_map.get(key) or {}
+        raw = entry.get("facts") if isinstance(entry, dict) else entry
+        return [str(f)[:max_chars].strip() for f in (raw or []) if str(f).strip()][:3]
+
+    profiles = npc_profiles if isinstance(npc_profiles, dict) else {}
+    ordered_keys = [str(k) for k in profiles]
+    for key in [*mem_map, *fact_map, *intent_map]:
+        if key not in ordered_keys:
+            ordered_keys.append(key)
+
+    rows: list[str] = []
+    for key in ordered_keys[:cap]:
+        profile = profiles.get(key)
+        profile = profile if isinstance(profile, dict) else {}
+        name = str(profile.get("name") or intent_names.get(key) or "").strip()
+        if not name:
+            entry = mem_map.get(key) or fact_map.get(key) or {}
+            name = str(entry.get("name") or "") if isinstance(entry, dict) else ""
+        name = name or "(unnamed)"
+        name = name[:max_chars].strip()
         emo_map = profile.get("current_emotional_state_by_universe") or {}
         emo = str((emo_map.get(universe_id) if universe_id else None) or "").strip()[:max_chars]
         rel_map = (profile.get("relationship_states_by_universe") or {}).get(universe_id or "", {}) or {}
         rel = rel_map.get(player_id or "", {}) if isinstance(rel_map.get(player_id or ""), dict) else {}
         disposition = str(rel.get("disposition") or "")[:max_chars].strip()
         speech = str(profile.get("speech_style") or "")[:max_chars].strip()
-        if not (emo or disposition or speech):
+        memories = _memories_for(key)
+        facts = _facts_for(key)
+        intent = intent_map.get(key, "")
+        if not (emo or disposition or speech or memories or facts or intent):
             continue
         bits = []
         if emo:
@@ -257,18 +327,69 @@ def _npc_state_block(
             bits.append(f'disposition="{disposition}"')
         if speech:
             bits.append(f'speech_style="{speech}"')
+        if intent:
+            bits.append(f"intent: {intent}")
+        if memories:
+            bits.append("recalls: " + "; ".join(memories))
+        if facts:
+            bits.append("knows: " + "; ".join(facts))
         rows.append(f"- {name}: " + ", ".join(bits))
     if not rows:
         return ""
-    return "\n\nNPC STATE (use these in dialogue; do not contradict):\n" + "\n".join(rows) + "\n"
+    return (
+        "\n\nNPC STATE (use these in dialogue; play each NPC from their intent and "
+        "what they know; do not contradict):\n" + "\n".join(rows) + "\n"
+    )
 
 
-def _opening_recap_block(text: str | None, *, max_chars: int = 120) -> str:
-    """Render the LAST SCENE line. Empty when no text."""
+def _opening_recap_block(text: str | None, *, max_chars: int | None = None) -> str:
+    """Render the LAST SCENE line. Empty when no text.
+
+    The recap is the previous scene's summary; it is shown in full, so the
+    GM knows what happened last time instead of a fragment of it. Callers
+    that need a hard limit can still pass ``max_chars``.
+    """
     if not text:
         return ""
-    truncated = str(text).strip().replace("\n", " ")[:max_chars]
-    return f"\n\nLAST SCENE: {truncated}"
+    collapsed = str(text).strip().replace("\n", " ")
+    if max_chars is not None:
+        collapsed = collapsed[:max_chars]
+    return f"\n\nLAST SCENE: {collapsed}"
+
+
+def _story_ledger_block(
+    ledger_entries: Any,
+    *,
+    max_entries: int = 6,
+    max_chars: int = 600,
+) -> str:
+    """Render the campaign's ledger as a labeled narrator block.
+
+    The ledger is the campaign's memory: one entry per finished scene. It is
+    rendered on every turn of a scene, so the GM knows what happened in the
+    scenes before this one.
+    """
+    if not isinstance(ledger_entries, list) or not ledger_entries:
+        return ""
+    rows: list[str] = []
+    for entry in ledger_entries[-max_entries:]:
+        if not isinstance(entry, dict):
+            continue
+        summary = " ".join(str(entry.get("summary") or "").split())
+        if not summary:
+            continue
+        index = entry.get("scene_index", "?")
+        rows.append(f"- Scene {index}: {summary[:max_chars]}")
+        questions = entry.get("open_questions") or []
+        if isinstance(questions, list) and questions:
+            listed = "; ".join(str(question) for question in questions[:3])
+            rows.append(f"  Still open: {listed}")
+    if not rows:
+        return ""
+    return (
+        "\n\nCAMPAIGN LEDGER (what happened in earlier scenes — stay consistent "
+        "with it, do not recap it verbatim):\n" + "\n".join(rows) + "\n"
+    )
 
 
 def _foreshadowing_block(open_items: Any, *, turns_count: int, cap: int = 5, max_chars: int = 200) -> str:
@@ -404,6 +525,7 @@ class Narrator(BaseAgent):
             ) = await self._reconcile_gm_draft(  # type: ignore[no-untyped-call]
                 gm_verdict=gm_verdict,
                 resolution=resolution,
+                user_input=user_input,
                 context=context,
                 game_context=game_context,
                 session_tone=session_tone,
@@ -429,6 +551,10 @@ class Narrator(BaseAgent):
                 lorebook_context=lorebook_context,
                 story_state=story_state,
             )
+
+        combat_narrative = (context or {}).get("combat_narrative", "")
+        if combat_narrative:
+            narrative_text = f"{narrative_text}\n\n{combat_narrative}".strip()
 
         # --- Persist turn to MongoDB ---
         # OOC/meta calls (persist_turn=False) run against a synthetic scene id
@@ -603,7 +729,7 @@ class Narrator(BaseAgent):
 
                 compact_gc = GameSystemRuntime(game_context).compact_for_narrator()
                 system_name = compact_gc.get("name", "")
-            except Exception:
+            except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _generate_once)
                 logger.debug("GameSystemRuntime unavailable, using raw game_context name")
                 compact_gc = {"name": game_context.get("name", "")}
                 system_name = game_context.get("name", "")
@@ -631,12 +757,23 @@ class Narrator(BaseAgent):
         if actor_block:
             profile_context += actor_block
 
-        # Inject NPC state (Task 4): per-NPC emotion + relationship + voice.
+        # Inject CAST block (Phase 4 Task 1/2): who is who + the agency rule,
+        # right next to the actor block it governs. Also forwarded as the
+        # dedicated ``cast_context`` signature input below.
+        cast_block = _cast_block(context.get("cast"))
+        if cast_block:
+            profile_context += cast_block
+
+        # Inject NPC state (Task 4 + Phase 4 Tasks 7-9): per-NPC emotion +
+        # relationship + voice + intent + recall + known facts.
         profile_context += _npc_state_block(
             context.get("npc_profiles"),
             universe_id=context.get("universe_id")
             or (str(getattr(story_state, "universe_id", "")) if story_state else None),
             player_id=str(actor.get("id")) if isinstance(actor, dict) and actor.get("id") else None,
+            npc_memories=context.get("npc_memories"),
+            npc_facts=context.get("npc_facts"),
+            npc_intents=context.get("npc_intents"),
         )
 
         # Inject OPEN FORESHADOWING (Task 6).
@@ -665,6 +802,10 @@ class Narrator(BaseAgent):
             )
             profile_context += story_block
 
+            # The campaign's ledger: what happened in the scenes before this
+            # one. It is rendered on every turn, not only on the opening one.
+            profile_context += _story_ledger_block(getattr(story_state, "ledger_entries", None))
+
         # Inject established facts for continuity (prevents name/setting drift)
         established_facts = context.get("established_facts")
         if established_facts and isinstance(established_facts, list) and established_facts:
@@ -690,7 +831,7 @@ class Narrator(BaseAgent):
                     tc_prompt = tc.to_narrator_prompt()
                     if tc_prompt:
                         profile_context += "\n\nTURN CONTEXT:\n" + tc_prompt
-                except Exception:
+                except Exception:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in _generate_once)
                     # If TurnContext construction fails, inject raw dict
                     profile_context += "\n\nTURN CONTEXT:\n" + json.dumps(turn_ctx, default=str)[:2000]
             elif hasattr(turn_ctx, "to_narrator_prompt"):
@@ -759,6 +900,7 @@ class Narrator(BaseAgent):
             "tone_context": tone_context,
             "game_system_context": json.dumps(compact_gc, ensure_ascii=False, default=str),
             "scene_context": json.dumps(context.get("entities", [])[:5], default=str),
+            "cast_context": cast_block,
             "profile_context": profile_context,
             "memory_context": json.dumps(context.get("memories", [])[:3], default=str),
             "prior_turns": json.dumps(context.get("turns", [])[-8:], default=str),
@@ -793,7 +935,11 @@ class Narrator(BaseAgent):
                 if narrative_text.strip():
                     break
                 logger.warning("Narrator returned empty narrative_text (attempt %d)", attempt + 1)
-            except Exception as exc:
+            except QuotaExceededError:
+                # The acting owner is over their daily model budget: fail the
+                # turn visibly (429 / WS error event) instead of degrading.
+                raise
+            except Exception as exc:  # noqa: BLE001  # reason: falls back to `classify_llm_error(exc)` on failure (in _generate_once)
                 info = classify_llm_error(exc)
                 if info.error_class == LLMErrorClass.UNKNOWN:
                     # Unrecognized failure shape — almost certainly the DSPy
@@ -813,6 +959,8 @@ class Narrator(BaseAgent):
                     )
                     prediction = None
                     last_provider_error = LLMProviderUnavailable(info)
+                    if not info.retryable:
+                        break
 
         if last_provider_error is not None:
             raise last_provider_error
@@ -841,7 +989,7 @@ class Narrator(BaseAgent):
             ms.entity_context = context.get("entities") or []
             try:
                 await apply_npc_emotion_updates(ms, emo_dict)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _generate_once)
                 logger.debug("npc emotion dispatch failed: %s", exc)
 
         if not narrative_text.strip():
@@ -937,8 +1085,22 @@ class Narrator(BaseAgent):
 
     _OUTCOME_ROLLED_TYPES = {"dice", "contested", "pending_roll"}
 
+    # Resolution types that are pure Q&A — the GM's draft already IS the
+    # answer, so a refinement pass adds voice but no new information (L5,
+    # docs/architecture/LATENCY_OPTIMIZATION_PLAN.md).
+    _SIMPLE_QA_TYPES = frozenset({"oracle", "rag_lookup", "forced_narrative_clarification"})
+
+    @classmethod
+    def _skip_simple_turn(cls, resolution: dict[str, Any] | None) -> bool:
+        """True when MONITOR_NARRATOR_SKIP_SIMPLE_TURNS=1 and this is a simple
+        no-roll Q&A turn whose GM draft can be used verbatim."""
+        if os.environ.get("MONITOR_NARRATOR_SKIP_SIMPLE_TURNS", "").strip() not in ("1", "true", "True", "yes"):
+            return False
+        rtype = (resolution or {}).get("resolution_type")
+        return rtype in cls._SIMPLE_QA_TYPES and rtype not in cls._OUTCOME_ROLLED_TYPES
+
     @staticmethod
-    def _outcome_summary(resolution):  # type: ignore[no-untyped-def]
+    def _outcome_summary(resolution: dict[str, Any] | None) -> str:
         """One-line factual summary of the resolution for the compat check."""
         if not resolution:
             return "no outcome yet"
@@ -952,6 +1114,43 @@ class Narrator(BaseAgent):
         if fx:
             parts.append("effects=" + ",".join(map(str, fx)))
         return "; ".join(parts)
+
+    @classmethod
+    def _settled_outcome(cls, resolution: dict[str, Any] | None) -> str | None:
+        """The outcome the narration must show, when the turn settled one.
+
+        Rolled turns carry their graded result. A trivial turn is one the GM
+        judged needs no roll because nothing meaningfully opposes it, so it
+        succeeds. Narrative, pending and question turns settle nothing here.
+        """
+        if not resolution:
+            return None
+        rtype = resolution.get("resolution_type")
+        if rtype in cls._OUTCOME_ROLLED_TYPES and resolution.get("success_level") not in (None, "pending"):
+            return cls._outcome_summary(resolution)
+        if rtype == "trivial":
+            return "type=trivial; success=success (no roll: nothing meaningfully opposes the action, so it happens)"
+        return None
+
+    _PENDING_ROLL_TYPES = frozenset({"propose_roll", "forced_narrative_pushback"})
+
+    @classmethod
+    def _pending_roll(cls, resolution: dict[str, Any] | None) -> str | None:
+        """Describe a roll the player has been asked to make, if any.
+
+        Live play (2026-12-01): on a proposed roll the GM draft already told
+        the player they "break past him", so the later roll had nothing left
+        to decide.
+        """
+        if not resolution or resolution.get("resolution_type") not in cls._PENDING_ROLL_TYPES:
+            return None
+        stat = resolution.get("stat") or "the relevant stat"
+        target = resolution.get("difficulty_class")
+        if target is None:
+            return f"{stat} roll"
+        if resolution.get("roll_under"):
+            return f"{stat} roll, succeeding on {target} or under"
+        return f"{stat} roll against DC {target}"
 
     @staticmethod
     def _normalize_compat(raw):  # type: ignore[no-untyped-def]
@@ -978,6 +1177,7 @@ class Narrator(BaseAgent):
         gm_profile=None,
         lorebook_context=None,
         story_state=None,
+        user_input=None,
     ):
         """Reconcile the GM's pre-roll draft with the outcome into prose.
 
@@ -987,13 +1187,20 @@ class Narrator(BaseAgent):
 
         Returns: (narrative_text, proposals, minutes_elapsed, suggested_actions)
         """
+        if isinstance(gm_verdict, dict):
+            from monitor_agents.gm_tools.contracts import GMVerdict
+
+            gm_verdict = GMVerdict.from_dict(gm_verdict)
+
         # Empty draft: fall back to legacy generation.
         draft_text = getattr(gm_verdict, "narrative_draft", None) or ""
         if not draft_text.strip():
             logger.info("narrator.refine.empty_draft; falling back to legacy _generate path")
+            # Keep the turn's resolution: with resolution=None a degraded GM
+            # call dropped the dice result and the narration was unanchored.
             return await self._generate_narrative_and_proposals(
-                user_input=getattr(gm_verdict, "reasoning", "") or None,
-                resolution=None,
+                user_input=user_input or getattr(gm_verdict, "reasoning", "") or None,
+                resolution=resolution,
                 context=context,
                 game_context=game_context,
                 session_tone=session_tone,
@@ -1008,13 +1215,21 @@ class Narrator(BaseAgent):
         rtype = (resolution or {}).get("resolution_type")
         a_roll_happened = rtype in self._OUTCOME_ROLLED_TYPES
 
+        # L5 (opt-in): simple Q&A turns skip the refine call entirely and
+        # ship the GM's draft verbatim — saves one 5-15s serial LLM call.
+        if not a_roll_happened and self._skip_simple_turn(resolution):
+            logger.info("narrator.skip_simple_turn type=%s; using gm_draft verbatim", rtype)
+            return draft_text, [], 1, [], None
+
         compat = "COMPATIBLE"  # default for non-rolled turns
         if a_roll_happened:
-            outcome_summary = self._outcome_summary(resolution)  # type: ignore[no-untyped-call]
+            outcome_summary = self._outcome_summary(resolution)
             try:
                 pred = self._compat_check(draft=draft_text, outcome_summary=outcome_summary)
                 compat = self._normalize_compat(getattr(pred, "verdict", None))  # type: ignore[no-untyped-call]
-            except Exception as exc:
+            except QuotaExceededError:
+                raise
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _reconcile_gm_draft)
                 logger.info(
                     "narrator.reconcile.compat_check_failed (%s); using DIVERGES",
                     exc,
@@ -1033,7 +1248,7 @@ class Narrator(BaseAgent):
         if compat == "INCOMPATIBLE":
             logger.info("narrator.reconcile.INCOMPATIBLE; regenerating from outcome")
             return await self._generate_narrative_and_proposals(
-                user_input=getattr(gm_verdict, "reasoning", "") or None,
+                user_input=user_input or getattr(gm_verdict, "reasoning", "") or None,
                 resolution=resolution,
                 context=context,
                 game_context=game_context,
@@ -1068,7 +1283,19 @@ class Narrator(BaseAgent):
             "tool_calls_made": list(getattr(gm_verdict, "tool_calls_made", []) or []),
         }
         if compat == "DIVERGES":
-            resolution_summary["outcome_anchor"] = self._outcome_summary(resolution)  # type: ignore[no-untyped-call]
+            resolution_summary["outcome_anchor"] = self._outcome_summary(resolution)
+        # The settled outcome travels with every refine, not only when the
+        # compat check flags a divergence: live play (2026-12-01) showed a
+        # roll-under success and two no-roll successes narrated as failures,
+        # because the refine prompt carried neither the outcome nor the draft.
+        settled = self._settled_outcome(resolution)
+        if settled:
+            resolution_summary["outcome"] = settled
+        if user_input:
+            resolution_summary["player_action"] = str(user_input)
+        pending = self._pending_roll(resolution)
+        if pending:
+            resolution_summary["pending_roll"] = pending
 
         # NOTE(pre-G-4 lint cleanup): removed dead ``source_profile`` /
         # ``compact_gc`` / ``system_name`` / ``tone_context`` /
@@ -1080,14 +1307,16 @@ class Narrator(BaseAgent):
         degraded: LLMProviderUnavailable | None = None
         try:
             narrative_text = await self._generate_narrative_text(
-                user_input=getattr(gm_verdict, "reasoning", "") or None,
+                user_input=user_input or getattr(gm_verdict, "reasoning", "") or None,
                 resolution=resolution_summary,
                 context=context,
                 game_context=game_context,
                 session_tone=session_tone,
                 gm_profile=gm_profile,
             )
-        except Exception as exc:
+        except QuotaExceededError:
+            raise
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _reconcile_gm_draft)
             logger.warning("narrator.refine.failed; using gm_draft verbatim: %s", exc)
             narrative_text = draft_text
             degraded = (
@@ -1268,6 +1497,8 @@ class Narrator(BaseAgent):
         """Convert a Resolver outcome dict to a summary string for the Narrator prompt."""
         if not resolution:
             return "narrative"
+        if "gm_draft" in resolution:
+            return self._format_refine_request(resolution)
         res_type = resolution.get("resolution_type", "")
         success = resolution.get("success_level", "unknown")
         stat = resolution.get("stat")
@@ -1281,6 +1512,9 @@ class Narrator(BaseAgent):
             is_yes = ora.get("is_yes")
             lik = ora.get("likelihood")
             return f"ORACLE RESOLUTION: Result is {out} (Yes: {is_yes}) based on {lik} likelihood. Ground your description in this fixed truth."
+
+        if res_type == "rag_lookup":
+            return f"LOOKUP RESULT: Answer the player from this material and do not contradict it.\n{resolution.get('answer', '')}"
 
         # Propose-roll: GM should invite the player to roll, not narrate an outcome
         if res_type == "propose_roll":
@@ -1300,6 +1534,46 @@ class Narrator(BaseAgent):
         if effects:
             parts.append(f"Effects: {', '.join(str(e) for e in effects)}")
         return ". ".join(parts)
+
+    @staticmethod
+    def _format_refine_request(summary: dict[str, Any]) -> str:
+        """Render a reconcile summary (GM draft + settled outcome) for the prompt.
+
+        Before this, the refine call formatted the summary like a resolver
+        dict and sent only its success word: the GM draft, the roll and the
+        divergence anchor never reached the model.
+        """
+        lines: list[str] = []
+        outcome = summary.get("outcome_anchor") or summary.get("outcome")
+        if outcome:
+            lines.append(
+                "OUTCOME (binding): " + str(outcome) + ". The narration must show exactly this result: "
+                "a success succeeds, a partial success succeeds at a cost, a failure fails."
+            )
+        if summary.get("outcome_anchor"):
+            lines.append("The GM draft below was written before the roll and contradicts it: rewrite those parts.")
+        pending = summary.get("pending_roll")
+        if pending:
+            lines.append(
+                f"ROLL PENDING: the player is being asked for a {pending}. The result is NOT decided: "
+                "do not say whether the action works. Narrate up to the moment of risk and invite the roll; "
+                "rewrite any part of the draft below that decides the outcome."
+            )
+        action = summary.get("player_action")
+        if action:
+            lines.append(f"PLAYER ACTION: {action}")
+        draft = str(summary.get("gm_draft") or "").strip()
+        if draft:
+            lines.append(
+                "GM DRAFT (refine it: keep its voice and details, change only what conflicts with the outcome):\n"
+                + draft
+            )
+        reasoning = str(summary.get("gm_reasoning") or "").strip()
+        if reasoning:
+            lines.append(f"GM REASONING: {reasoning}")
+        if not outcome and summary.get("success_level") not in (None, "pending"):
+            lines.append(f"Outcome: {summary.get('success_level')}")
+        return "\n".join(lines) or "narrative"
 
     async def _persist_turn(
         self,

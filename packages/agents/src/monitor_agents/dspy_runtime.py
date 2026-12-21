@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import structlog
+
 import asyncio
 import contextvars
 import logging
@@ -17,6 +19,8 @@ from monitor_data.db.postgres import PostgresClient
 from monitor_data.schemas.llm_config import LLMProviderType, ModelRole
 
 from monitor_agents.llm_registry import LLMClient, LLMRegistry
+
+log = structlog.get_logger()
 
 stream_callback_var = contextvars.ContextVar("stream_callback", default=None)
 
@@ -92,8 +96,8 @@ class _MonitorLitellmLogger(litellm.integrations.custom_logger.CustomLogger):
                 _format_messages(messages),
                 resp_text,
             )
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in log_success_event)
+            log.debug("LLM log callback failed", exc_info=True)
 
     def log_failure_event(self, kwargs: dict, response_obj: Any, start_time: float, end_time: float) -> None:
         if not _llm_log_enabled:
@@ -113,8 +117,8 @@ class _MonitorLitellmLogger(litellm.integrations.custom_logger.CustomLogger):
                 _format_messages(messages),
                 error,
             )
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in log_failure_event)
+            log.debug("LLM log callback failed", exc_info=True)
 
 
 if _llm_log_enabled:
@@ -205,7 +209,7 @@ def _load_node_roles_from_env() -> dict[str, ModelRole]:
         import json as _json
 
         overrides = _json.loads(raw)
-    except Exception:
+    except (ValueError, TypeError):  # narrowed: JSON/base64/enum failures; RecursionError/MemoryError now propagate
         return out
     if not isinstance(overrides, dict):
         return out
@@ -476,7 +480,7 @@ def describe_dspy_target(
             "model": client.model,
             "base_url": client.base_url,
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in describe_dspy_target)
         logging.getLogger(__name__).debug(
             "Could not resolve DSPy target metadata for %s/%s: %s",
             normalized,
@@ -500,6 +504,68 @@ def _model_string_for_dspy(client: LLMClient) -> str:
     if "/" in client.model:
         return client.model
     return f"openai/{client.model}"
+
+
+# ---------------------------------------------------------------------------
+# Per-model-call usage accounting (multi-tenancy)
+# ---------------------------------------------------------------------------
+# One small helper plus one call site (the ``@_track_model_usage`` line on
+# ``CachedDSPyLM.__call__``): every model call checks the acting owner's
+# daily cap first (typed ``QuotaExceededError`` at the cap) and records its
+# prompt/completion tokens plus one call afterward. No owner in context
+# (local mode, scripts, ingestion workers, tests) means no accounting —
+# existing behavior is unchanged there. A failed usage write is logged and
+# recorded, never raised into the turn.
+# ---------------------------------------------------------------------------
+
+
+def _estimate_call_tokens(
+    model: str,
+    prompt: str | None,
+    messages: list[dict] | None,
+    result: Any,
+) -> tuple[int, int]:
+    """(prompt_tokens, completion_tokens) for one model call.
+
+    Prefers litellm's offline token counter and falls back to a chars/4
+    estimate so accounting can never raise into the turn.
+    """
+    import litellm
+
+    def _count(text: str) -> int:
+        try:
+            return int(litellm.token_counter(model=model, text=text))
+        except Exception:  # noqa: BLE001  # reason: estimation must never fail the call it describes
+            return max(1, len(text) // 4)
+
+    prompt_text = prompt or ""
+    if messages:
+        try:
+            prompt_tokens = int(litellm.token_counter(model=model, messages=messages))
+        except Exception:  # noqa: BLE001  # reason: estimation must never fail the call it describes
+            prompt_tokens = _count("".join(str(m.get("content", "")) for m in messages))
+    else:
+        prompt_tokens = _count(prompt_text)
+    outputs = result if isinstance(result, list) else [result]
+    completion_tokens = _count("".join(str(part or "") for part in outputs))
+    return prompt_tokens, completion_tokens
+
+
+def _track_model_usage(fn):
+    """Wrap ``CachedDSPyLM.__call__``: quota check before, usage record after."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self: Any, prompt: Any = None, messages: Any = None, **call_kwargs: Any) -> Any:
+        from monitor_data.usage import enforce_owner_quota, record_model_usage
+
+        enforce_owner_quota()
+        result = fn(self, prompt=prompt, messages=messages, **call_kwargs)
+        prompt_tokens, completion_tokens = _estimate_call_tokens(self.model, prompt, messages, result)
+        record_model_usage(tokens=prompt_tokens + completion_tokens, calls=1)
+        return result
+
+    return wrapper
 
 
 def get_dspy_lm(
@@ -575,6 +641,7 @@ def get_dspy_lm(
             self.node_name = kwargs.pop("monitor_node_name", "")
             super().__init__(model, **kwargs)
 
+        @_track_model_usage
         def __call__(self, prompt=None, messages=None, **call_kwargs):
             if messages and isinstance(messages, list) and "anthropic" in self.model.lower():
                 for m in messages:
@@ -625,8 +692,8 @@ def get_dspy_lm(
                                 loop.create_task(cb(kind, data))
                             elif kind == "thinking_end":
                                 loop.create_task(cb(kind, None))
-                        except Exception:
-                            pass
+                        except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _emit)
+                            log.debug("stream callback dispatch failed", exc_info=True)
 
                     for chunk in response:
                         if getattr(chunk, "choices", None):
@@ -660,9 +727,20 @@ def get_dspy_lm(
                                     _emit("thinking_chunk", text)
 
                     return [full_text]
-                except Exception:
+                except Exception:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in _emit)
                     # Fallback to standard (non-streaming) execution below.
-                    pass
+                    log.debug("streaming execution failed; falling back to non-streaming", exc_info=True)
+
+            # Direct-voice live streaming (light RP). Deliberately separate
+            # from the narrator path above: the streaming machinery lives in
+            # monitor_agents.voice_stream. Returns None when streaming is
+            # unavailable — the standard call below then runs unchanged.
+            if messages and self.node_name == "npc_voice":
+                from monitor_agents.voice_stream import try_stream_voice_reply
+
+                streamed = try_stream_voice_reply(self.model, messages, {**self.kwargs, **call_kwargs})
+                if streamed is not None:
+                    return streamed
 
             return super().__call__(prompt=prompt, messages=messages, **call_kwargs)
 

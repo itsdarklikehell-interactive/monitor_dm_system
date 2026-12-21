@@ -8,6 +8,7 @@ when databases are not available.
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -15,9 +16,11 @@ from uuid import UUID, uuid4
 import structlog
 
 from monitor_data.schemas.entities import LevelUpResponse, LevelUpRequest, DowntimeResponse
+from monitor_data.tenancy import OwnerViolationError, acting_owner, game_system_scope
+from monitor_data.usage import QuotaExceededError
 from monitor_agents.services.entity_service import EntityProgressionService
 
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile, Depends
 from monitor_agents.analyzer._game_system_persistence import (
     _build_attributes,
     _build_character_creation,
@@ -49,12 +52,34 @@ from monitor_data.schemas.game_systems import (
 from monitor_data.schemas.relationships import RelationshipUpdate
 from monitor_data.tools.mongodb_tools import (
     mongodb_create_game_system,
+    mongodb_get_game_system,
     mongodb_delete_game_system,
+    mongodb_set_game_system_public,
     mongodb_update_game_system,
 )
 from pydantic import BaseModel
 
 from monitor_ui.config import get_settings
+
+from monitor_data.db.postgres import PostgresClient
+from monitor_ui.auth import (
+    Principal,
+    get_current_user,
+    get_postgres,
+    is_local_mode,
+    require_admin,
+    usage_quota_guard,
+)
+from monitor_ui.ownership import (
+    owned_entity_ids,
+    owned_world_ids,
+    require_character_owner,
+    refuse_if_borrowed,
+    require_entities_owner,
+    require_game_system_editor,
+    require_universe_owner,
+    resource_route_guard,
+)
 
 from .character_storage import (
     create_character as _create_character_doc,
@@ -109,9 +134,11 @@ from .entities_schemas import (
 )
 from .ingest_shared import validate_uuid
 
+log = structlog.get_logger()
+
 logger = structlog.get_logger()
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(resource_route_guard)])
 _settings = get_settings()
 
 
@@ -121,9 +148,21 @@ _settings = get_settings()
 
 
 async def _query_npcs(
-    q: str | None, limit: int, offset: int, entity_types: list[str] | None = None
+    q: str | None,
+    limit: int,
+    offset: int,
+    entity_types: list[str] | None = None,
+    universe_id: str | None = None,
+    owned_universe_ids: list[str] | None = None,
 ) -> tuple[list[NPC], int]:
-    """Query Neo4j for entities of any type."""
+    """Query Neo4j for entities of any type.
+
+    ``owned_universe_ids`` is the caller's ownership scope: None only in
+    auth-disabled local mode; an empty list yields no rows, never an
+    unscoped fallback (plan D4).
+    """
+    if owned_universe_ids is not None and not owned_universe_ids:
+        return [], 0
     try:
         from monitor_data.db.neo4j import get_neo4j_client
 
@@ -131,6 +170,14 @@ async def _query_npcs(
 
         where_parts: list[str] = []
         params: dict[str, Any] = {}
+
+        if universe_id:
+            where_parts.append("e.universe_id = $universe_id")
+            params["universe_id"] = universe_id
+
+        if owned_universe_ids is not None:
+            where_parts.append("e.universe_id IN $owned_universe_ids")
+            params["owned_universe_ids"] = owned_universe_ids
 
         if entity_types:
             where_parts.append("e.entity_type IN $entity_types")
@@ -186,8 +233,19 @@ async def _query_npcs(
         ]
         return npcs, total
 
-    except Exception:
+    except Exception:  # noqa: BLE001  # reason: falls back to `[], 0` on failure (in _query_npcs)
         return [], 0
+
+
+def _is_mine(is_builtin: bool, owner_id: str | None) -> bool:
+    """Whether the caller owns a system. Local mode has one user, who owns all of them."""
+    owner = acting_owner()
+    return not is_builtin and (owner is None or owner_id == owner)
+
+
+def system_sharing(system: GameSystemResponse) -> dict[str, bool]:
+    """Who can see a system, without naming its owner."""
+    return {"is_public": system.is_public, "is_mine": _is_mine(system.is_builtin, system.owner_id)}
 
 
 async def _query_systems() -> list[RPGSystem]:
@@ -199,7 +257,7 @@ async def _query_systems() -> list[RPGSystem]:
         client: AsyncIOMotorClient = AsyncIOMotorClient(_settings.mongodb_uri, serverSelectionTimeoutMS=2000)  # type: ignore
         db = client[_settings.mongodb_database]
         coll = db["game_systems"]
-        docs = await coll.find({}).to_list(length=100)
+        docs = await coll.find(game_system_scope()).to_list(length=500)
         client.close()
 
         systems = []
@@ -275,6 +333,8 @@ async def _query_systems() -> list[RPGSystem]:
                     resources=resources,
                     rules=rules,
                     is_builtin=doc.get("is_builtin", False),
+                    is_public=bool(doc.get("is_public")),
+                    is_mine=_is_mine(doc.get("is_builtin", False), doc.get("owner_id")),
                     source_document_id=doc.get("source_document_id"),
                     character_count=0,
                     session_count=0,
@@ -284,7 +344,7 @@ async def _query_systems() -> list[RPGSystem]:
             )
 
         return systems
-    except Exception:
+    except Exception:  # noqa: BLE001  # reason: falls back to `[]` on failure (in _query_systems)
         return []
 
 
@@ -465,11 +525,17 @@ def _persist_generated_entity(
 async def list_npcs(
     q: str | None = Query(default=None, description="Search term"),
     entity_type: str | None = Query(default=None, description="Comma-separated entity types to include"),
+    universe_id: str | None = Query(default=None, description="Restrict to one universe"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
 ) -> PaginatedNPCs:
     entity_types = [t.strip() for t in entity_type.split(",") if t.strip()] if entity_type else None
-    items, total = await _query_npcs(q, limit, offset, entity_types)
+    # universe_id (when given) is owner-checked by the router guard; without
+    # it the list must still be limited to the caller's own universes.
+    owned = await owned_world_ids(db, principal)
+    items, total = await _query_npcs(q, limit, offset, entity_types, universe_id or None, owned)
     return PaginatedNPCs(items=items, total=total, limit=limit, offset=offset)
 
 
@@ -514,7 +580,10 @@ async def get_npc(npc_id: str) -> NPCDetail:
         if isinstance(props, str):
             try:
                 props = _json.loads(props)
-            except Exception:
+            except (
+                ValueError,
+                TypeError,
+            ):  # narrowed: JSON/base64/enum failures; RecursionError/MemoryError now propagate
                 props = {}
 
         return NPCDetail(
@@ -534,6 +603,8 @@ async def get_npc(npc_id: str) -> NPCDetail:
         )
 
     except HTTPException:
+        raise
+    except (QuotaExceededError, OwnerViolationError):
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -754,6 +825,7 @@ def _rpg_system_from_response(system: GameSystemResponse) -> RPGSystem:
             for r in system.rules
         ],
         is_builtin=system.is_builtin,
+        **system_sharing(system),
         source_document_id=str(system.source_document_id) if system.source_document_id else None,
         character_count=0,
         session_count=0,
@@ -762,7 +834,7 @@ def _rpg_system_from_response(system: GameSystemResponse) -> RPGSystem:
     )
 
 
-@router.post("/systems", response_model=RPGSystem, status_code=201)
+@router.post("/systems", response_model=RPGSystem, status_code=201, dependencies=[Depends(require_admin)])
 async def create_system(body: RPGSystemCreateRequest) -> RPGSystem:
     """Hand-author a game system with no source PDF (Finding 8, second gap).
 
@@ -778,9 +850,14 @@ async def create_system(body: RPGSystemCreateRequest) -> RPGSystem:
     return _rpg_system_from_response(created)
 
 
+# A system is private to its owner, who edits and deletes it. Admins can publish
+# their own for everybody to read (DL-20).
 @router.put("/systems/{system_id}", response_model=RPGSystem)
-async def update_system(system_id: str, body: RPGSystemUpdateRequest) -> RPGSystem:
+async def update_system(
+    system_id: str, body: RPGSystemUpdateRequest, principal: Principal = Depends(get_current_user)
+) -> RPGSystem:
     uid = validate_uuid(system_id, "system id")
+    await require_game_system_editor(principal, system_id)
 
     try:
         updated = await asyncio.to_thread(mongodb_update_game_system, uid, _build_game_system_update(body))
@@ -789,10 +866,44 @@ async def update_system(system_id: str, body: RPGSystemUpdateRequest) -> RPGSyst
     return _rpg_system_from_response(updated)
 
 
-@router.delete("/systems/{system_id}", status_code=204)
-async def delete_system(system_id: str) -> None:
-    """Delete a game system from MongoDB."""
+class SystemVisibilityRequest(BaseModel):
+    """Whether a game system is in the public pool."""
+
+    is_public: bool
+
+
+@router.put("/systems/{system_id}/visibility", response_model=RPGSystem, dependencies=[Depends(require_admin)])
+async def set_system_visibility(
+    system_id: str,
+    body: SystemVisibilityRequest,
+    force: bool = False,
+    principal: Principal = Depends(get_current_user),
+) -> RPGSystem:
+    """Put a game system in the public pool, or take it out (admins only).
+
+    An admin publishes their own systems only. Any admin can withdraw a public
+    one, so the pool does not depend on who published it; it goes back to being
+    private to its owner. 409 while other users play with it, unless ``force``.
+    """
     uid = validate_uuid(system_id, "system id")
+    system = await asyncio.to_thread(mongodb_get_game_system, uid)
+    if system is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    if not body.is_public:
+        await refuse_if_borrowed(principal, system_id, force=force)
+    try:
+        updated = await asyncio.to_thread(mongodb_set_game_system_public, uid, body.is_public)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _rpg_system_from_response(updated)
+
+
+@router.delete("/systems/{system_id}", status_code=204)
+async def delete_system(system_id: str, force: bool = False, principal: Principal = Depends(get_current_user)) -> None:
+    """Delete a game system. 409 while other users play with it, unless ``force``."""
+    uid = validate_uuid(system_id, "system id")
+    await require_game_system_editor(principal, system_id)
+    await refuse_if_borrowed(principal, system_id, force=force)
     try:
         await asyncio.to_thread(mongodb_delete_game_system, uid)
     except ValueError as exc:
@@ -825,6 +936,8 @@ async def test_system(system_id: str) -> dict[str, Any]:
         raise
     except ImportError:
         raise HTTPException(status_code=503, detail="Agents layer not available")
+    except (QuotaExceededError, OwnerViolationError):
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -859,11 +972,13 @@ async def test_system_npc(system_id: str, body: GenerateEntityRequest | None = N
         raise
     except ImportError:
         raise HTTPException(status_code=503, detail="Agents layer not available")
+    except (QuotaExceededError, OwnerViolationError):
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@router.post("/generate")
+@router.post("/generate", dependencies=[Depends(usage_quota_guard)])
 async def generate_entity(body: GenerateEntityRequest) -> dict[str, Any]:
     """Preview or persist a playable PC/NPC from either a generic or pack-integrated system source."""
     try:
@@ -907,12 +1022,19 @@ async def generate_entity(body: GenerateEntityRequest) -> dict[str, Any]:
         raise
     except ImportError:
         raise HTTPException(status_code=503, detail="Agents layer not available")
+    except (QuotaExceededError, OwnerViolationError):
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @router.get("/systems/{system_id}/characters", response_model=list[Character])
-async def list_characters(system_id: str) -> list[Character]:
+async def list_characters(
+    system_id: str,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> list[Character]:
+    """Characters for a game system, scoped to the caller's universes (D4)."""
     try:
         from monitor_data.schemas.character_sheets import CharacterSheetFilter
         from monitor_data.schemas.entities import EntityFilter
@@ -920,23 +1042,36 @@ async def list_characters(system_id: str) -> list[Character]:
         from monitor_data.tools.neo4j_tools.entities import neo4j_list_entities
 
         system_uuid = UUID(system_id)
-        sheets = mongodb_list_character_sheets(
-            CharacterSheetFilter(
-                entity_id=None,
-                game_system_id=system_uuid,
-                system_source_type=None,
-                system_source_id=None,
-                is_active=None,
-                limit=200,
-                offset=0,
-            )
-        )
-        if not sheets.sheets:
+        owned_w = await owned_world_ids(db, principal)
+        # The filter caps a page at 100, and the sheets span every user, so read
+        # them all before dropping the ones this caller does not own.
+        sheets: list[Any] = []
+        while True:
+            page = mongodb_list_character_sheets(
+                CharacterSheetFilter(
+                    entity_id=None,
+                    game_system_id=system_uuid,
+                    system_source_type=None,
+                    system_source_id=None,
+                    is_active=None,
+                    limit=100,
+                    offset=len(sheets),
+                )
+            ).sheets
+            sheets.extend(page)
+            if len(page) < 100:
+                break
+        if not sheets:
             return []
 
-        entities = neo4j_list_entities(EntityFilter(limit=500)).entities
+        # Only entities in the caller's universes — never an unscoped list.
+        entities = neo4j_list_entities(
+            EntityFilter(limit=500, universe_ids=[UUID(i) for i in owned_w] if owned_w is not None else None)
+        ).entities
         entities_by_id: dict[str, Any] = {str(entity.id): entity for entity in entities}
 
+        # Drop sheets whose entity is not in the caller's universes —
+        # otherwise the sheet row itself (entity id, system, universe) leaks.
         return [
             Character(
                 id=str(sheet.entity_id),
@@ -949,9 +1084,10 @@ async def list_characters(system_id: str) -> list[Character]:
                 state_tags=list(getattr(entities_by_id.get(str(sheet.entity_id)), "state_tags", [])),
                 canon_level=str(getattr(entities_by_id.get(str(sheet.entity_id)), "canon_level", "canon")),
             )
-            for sheet in sheets.sheets
+            for sheet in sheets
+            if str(sheet.entity_id) in entities_by_id
         ]
-    except Exception:
+    except Exception:  # noqa: BLE001  # reason: falls back to `[]` on failure (in list_characters)
         return []
 
 
@@ -981,7 +1117,7 @@ def _count_character_memories(entity_ids: list[str]) -> int:
 
         coll = get_mongodb_client().get_collection("character_memories")
         return int(coll.count_documents({"entity_id": {"$in": entity_ids}}))
-    except Exception:
+    except Exception:  # noqa: BLE001  # reason: falls back to `0` on failure (in _count_character_memories)
         return 0
 
 
@@ -1020,23 +1156,77 @@ def _serialise_character(doc: dict) -> dict:  # type: ignore
 
 
 @router.post("/characters", response_model=CharacterDetail, status_code=201)
-async def create_character_endpoint(body: CharacterCreate) -> CharacterDetail:
+async def create_character_endpoint(
+    body: CharacterCreate, principal: Principal = Depends(get_current_user)
+) -> CharacterDetail:
     """Create a standalone character (stored in MongoDB, no universe required)."""
-    doc = _create_character_doc(body.model_dump())
+    doc = _create_character_doc({**body.model_dump(), "owner_id": str(principal.user_id)})
     return CharacterDetail(**_serialise_character(doc))
 
 
-@router.post("/characters/import-card", response_model=CharacterDetail, status_code=201)
-async def import_character_card(file: UploadFile = File(...)) -> CharacterDetail:
-    """Import a SillyTavern/Tavern character card (chara_card_v2 JSON, PNG, or CharX).
+def create_character_with_lorebook(
+    create: CharacterCreate,
+    lorebook_entries: list[Any],
+    scan_config: Any,
+    *,
+    owner_id: str,
+) -> dict[str, Any]:
+    """Create a standalone character owned by ``owner_id`` plus its embedded lorebook.
 
-    Also imports any embedded ``character_book`` lorebook entries. For CharX
-    archives, the icon asset is uploaded to MinIO and bound as the avatar.
+    Shared by the card-upload import and the marketplace import (MP-11).
     """
     from monitor_data.tools.mongodb_tools.lorebook_tools import (
         mongodb_bulk_create_lorebook_entries,
         mongodb_save_scan_config,
     )
+
+    doc = _create_character_doc({**create.model_dump(), "owner_id": owner_id})
+    character_id = doc.get("id") or doc.get("_id")
+    if character_id and lorebook_entries:
+        mongodb_bulk_create_lorebook_entries(character_id=str(character_id), entries=lorebook_entries)
+        mongodb_save_scan_config(str(character_id), scan_config)
+    return doc
+
+
+def character_card_for(character_id: str) -> dict[str, Any] | None:
+    """A standalone character as a chara_card_v2 dict with its lorebook, or None.
+
+    Callers check ownership first. Shared by card export and marketplace
+    publishing (MP-10).
+    """
+    from monitor_data.tools.mongodb_tools.lorebook_tools import (
+        mongodb_get_lorebook_entries,
+        mongodb_get_scan_config,
+    )
+
+    from .character_cards import build_character_card
+
+    doc = _get_character_doc(character_id)
+    if not doc:
+        return None
+    entries = mongodb_get_lorebook_entries(
+        character_id,
+        sort_by="order",
+        ascending=True,
+        include_inactive=True,
+    )
+    scan_config = mongodb_get_scan_config(character_id)
+    return build_character_card(
+        _serialise_character(doc),
+        lorebook_entries=[e.model_dump() for e in entries],
+        scan_config=scan_config,
+    )
+
+
+@router.post("/characters/import-card", response_model=CharacterDetail, status_code=201)
+async def import_character_card(
+    file: UploadFile = File(...), principal: Principal = Depends(get_current_user)
+) -> CharacterDetail:
+    """Import a SillyTavern/Tavern character card (chara_card_v2 JSON, PNG, or CharX).
+
+    Also imports any embedded ``character_book`` lorebook entries. For CharX
+    archives, the icon asset is uploaded to MinIO and bound as the avatar.
+    """
     from .character_cards import (
         extract_charx_assets,
         is_charx_file,
@@ -1071,57 +1261,46 @@ async def import_character_card(file: UploadFile = File(...)) -> CharacterDetail
                 key = f"assets/avatar/imported/{uuid4()}.{ext}"
                 await get_minio_client().upload(key, icon, content_type=content_type)
                 create.avatar_url = key
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in import_character_card)
             # Asset extraction is best-effort: a card without its icon is
             # still a valid import.
             logger.warning("charx asset extraction failed, importing without avatar: %s", exc)
 
-    doc = _create_character_doc(create.model_dump())
-    character_id = doc.get("id") or doc.get("_id")
-    if character_id and lorebook_entries:
-        mongodb_bulk_create_lorebook_entries(character_id=str(character_id), entries=lorebook_entries)
-        mongodb_save_scan_config(str(character_id), scan_config)
-
+    doc = create_character_with_lorebook(create, lorebook_entries, scan_config, owner_id=str(principal.user_id))
     return CharacterDetail(**_serialise_character(doc))
 
 
 @router.get("/characters/{character_id}/export-card")
 # reason: FastAPI/Pydantic v2 returns Any for dynamic model attributes; mypy can't narrow without explicit Annotated[]
-async def export_character_card(character_id: str) -> dict:  # type: ignore
+async def export_character_card(character_id: str, principal: Principal = Depends(get_current_user)) -> dict:  # type: ignore
     """Export a standalone character as a chara_card_v2 object.
 
     Includes the character's lorebook as an embedded ``character_book``.
     """
-    from monitor_data.tools.mongodb_tools.lorebook_tools import (
-        mongodb_get_lorebook_entries,
-        mongodb_get_scan_config,
-    )
-    from .character_cards import build_character_card
-
-    doc = _get_character_doc(character_id)
-    if not doc:
+    await require_character_owner(principal, character_id)
+    card = character_card_for(character_id)
+    if card is None:
         raise HTTPException(status_code=404, detail="Character not found")
-
-    entries = mongodb_get_lorebook_entries(character_id, sort_by="order", ascending=True)
-    scan_config = mongodb_get_scan_config(character_id)
-    return build_character_card(
-        _serialise_character(doc),
-        lorebook_entries=[e.model_dump() for e in entries],
-        scan_config=scan_config,
-    )
+    return card
 
 
 @router.get("/characters", response_model=list[CharacterDetail])
 async def list_characters_endpoint(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    principal: Principal = Depends(get_current_user),
 ) -> list[CharacterDetail]:
-    chars, _total = _list_characters_docs(limit=limit, offset=offset)
+    # Owner filter applied in Mongo before skip/limit (never unscoped).
+    owner = None if is_local_mode(principal) else str(principal.user_id)
+    chars, _total = _list_characters_docs(limit=limit, offset=offset, owner_id=owner)
     return [CharacterDetail(**_serialise_character(c)) for c in chars]
 
 
 @router.get("/characters/{character_id}", response_model=CharacterDetail)
-async def get_character_endpoint(character_id: str) -> CharacterDetail:
+async def get_character_endpoint(
+    character_id: str, principal: Principal = Depends(get_current_user)
+) -> CharacterDetail:
+    await require_character_owner(principal, character_id)
     doc = _get_character_doc(character_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Character not found")
@@ -1132,7 +1311,9 @@ async def get_character_endpoint(character_id: str) -> CharacterDetail:
 async def update_character_endpoint(
     character_id: str,
     body: CharacterUpdate,
+    principal: Principal = Depends(get_current_user),
 ) -> CharacterDetail:
+    await require_character_owner(principal, character_id)
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
@@ -1145,8 +1326,9 @@ async def update_character_endpoint(
 
 
 @router.delete("/characters/{character_id}", status_code=204)
-async def delete_character_endpoint(character_id: str) -> None:
-    deleted = _delete_character_doc(character_id)
+async def delete_character_endpoint(character_id: str, principal: Principal = Depends(get_current_user)) -> None:
+    await require_character_owner(principal, character_id)
+    deleted = _delete_character_doc(character_id, owner_id=None if is_local_mode(principal) else str(principal.user_id))
     if not deleted:
         raise HTTPException(status_code=404, detail="Character not found")
 
@@ -1155,8 +1337,12 @@ async def delete_character_endpoint(character_id: str) -> None:
 async def import_character_from_universe(
     character_id: str,
     body: CharacterImportRequest,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
 ) -> CharacterDetail:
     """Import an existing universe NPC as a standalone character."""
+    # The source NPC must live in a universe the caller owns (foreign → 404).
+    await require_entities_owner(db, principal, [body.source_entity_id])
     try:
         from monitor_data.db.neo4j import get_neo4j_client
 
@@ -1165,21 +1351,28 @@ async def import_character_from_universe(
             "MATCH (e:EntityInstance {id: $id}) RETURN e",
             {"id": body.source_entity_id},
         )
-    except Exception as exc:
+    except (QuotaExceededError, OwnerViolationError):
+        raise
+    except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in import_character_from_universe)
         raise HTTPException(status_code=502, detail=f"Neo4j lookup failed: {exc}")
 
     if not rows:
         raise HTTPException(status_code=404, detail="NPC not found in universe")
     entity = rows[0]["e"]
 
+    # Neo4j holds an entity's properties as a JSON string.
+    raw_props = entity.get("properties") or {}
+    props = json.loads(raw_props) if isinstance(raw_props, str) else raw_props
+
     doc = _create_character_doc(
         {
             "name": entity.get("name", "Unknown"),
             "description": entity.get("description", ""),
-            "personality": entity.get("properties", {}).get("personality", ""),
-            "gm_notes": entity.get("properties", {}).get("gm_notes", ""),
+            "personality": props.get("personality", ""),
+            "gm_notes": props.get("gm_notes", ""),
             "is_ooc_persona": body.as_ooc_persona,
             "entity_id": body.source_entity_id,
+            "owner_id": str(principal.user_id),
         }
     )
     return CharacterDetail(**_serialise_character(doc))
@@ -1187,9 +1380,10 @@ async def import_character_from_universe(
 
 @router.post("/characters/{character_id}/save-template")
 # reason: FastAPI handler with no return annotation; response_model inference needs Annotated[] for the returned dict literal
-async def save_template(character_id: str, template_name: str):  # type: ignore
+async def save_template(character_id: str, template_name: str, principal: Principal = Depends(get_current_user)):  # type: ignore
     from monitor_data.tools.neo4j_tools.entities import neo4j_save_template
 
+    await require_character_owner(principal, character_id)
     tid = neo4j_save_template(character_id, template_name)
     if not tid:
         from fastapi import HTTPException
@@ -1201,11 +1395,13 @@ async def save_template(character_id: str, template_name: str):  # type: ignore
 @router.get("/characters/{character_id}/memories")
 async def get_character_memories(
     character_id: str,
+    principal: Principal = Depends(get_current_user),
     min_importance: float = Query(default=0.0, ge=0.0, le=1.0),
     limit: int = Query(default=20, ge=1, le=100),
     # reason: FastAPI/Pydantic v2 returns Any for dynamic model attributes; mypy can't narrow without explicit Annotated[]
 ) -> dict:  # type: ignore
     """List memories for a character (from MongoDB character_memories collection)."""
+    await require_character_owner(principal, character_id)
     char = _get_character_doc(character_id)
     if not char:
         raise HTTPException(status_code=404, detail="Character not found")
@@ -1233,7 +1429,7 @@ async def get_character_memories(
             }
             for m in cursor
         ]
-    except Exception:
+    except Exception:  # noqa: BLE001  # reason: falls back to `[]` on failure (in get_character_memories)
         memories = []
         total = 0
 
@@ -1241,8 +1437,9 @@ async def get_character_memories(
 
 
 @router.delete("/characters/{character_id}/memories", status_code=204)
-async def clear_character_memories(character_id: str) -> None:
+async def clear_character_memories(character_id: str, principal: Principal = Depends(get_current_user)) -> None:
     """Delete all memories for a character."""
+    await require_character_owner(principal, character_id)
     char = _get_character_doc(character_id)
     if not char:
         raise HTTPException(status_code=404, detail="Character not found")
@@ -1254,8 +1451,8 @@ async def clear_character_memories(character_id: str) -> None:
 
         get_mongodb_client().get_collection("character_memories").delete_many({"entity_id": {"$in": entity_ids}})
         _increment_memory_count(character_id, delta=-char.get("memory_count", 0))
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in clear_character_memories)
+        log.warning("memory cleanup after entity delete failed", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1263,8 +1460,10 @@ async def clear_character_memories(character_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-@router.post("/characters/draft", response_model=CardDraftResponse)
-async def draft_character_card(body: CardDraftRequest) -> CardDraftResponse:
+@router.post("/characters/draft", response_model=CardDraftResponse, dependencies=[Depends(usage_quota_guard)])
+async def draft_character_card(
+    body: CardDraftRequest, principal: Principal = Depends(get_current_user)
+) -> CardDraftResponse:
     """LLM-assisted: draft card fields from a concept (does not persist)."""
     from . import character_conversation as cc
 
@@ -1275,14 +1474,25 @@ async def draft_character_card(body: CardDraftRequest) -> CardDraftResponse:
             description=body.description,
             personality=body.personality,
         )
-    except Exception as exc:
+    except (QuotaExceededError, OwnerViolationError):
+        # Tenancy refusals keep their typed shape: the app-level handlers map
+        # them to 429 / the generic 404 (see monitor_ui.main).
+        raise
+    except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in draft_character_card)
         raise HTTPException(status_code=502, detail=f"Draft failed: {exc}")
     return CardDraftResponse(**draft)
 
 
-@router.post("/characters/{character_id}/expand", response_model=CharacterExpandResponse)
+@router.post(
+    "/characters/{character_id}/expand",
+    response_model=CharacterExpandResponse,
+    dependencies=[Depends(usage_quota_guard)],
+)
 async def expand_character(
-    character_id: str, body: CharacterVersionCreateRequest | None = None
+    character_id: str,
+    body: CharacterVersionCreateRequest | None = None,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
 ) -> CharacterExpandResponse:
     """Promote a light card into a MONITOR-backed character (entity + NPCProfile).
 
@@ -1290,12 +1500,17 @@ async def expand_character(
     """
     from . import character_conversation as cc
 
+    await require_character_owner(principal, character_id)
     if not _get_character_doc(character_id):
         raise HTTPException(status_code=404, detail="Character not found")
     target_universe = body.universe_id if body else None
+    if target_universe:
+        await require_universe_owner(db, principal, target_universe)
     try:
         backing = await cc.ensure_character_backed(character_id, target_universe)
-    except Exception as exc:
+    except (QuotaExceededError, OwnerViolationError):
+        raise
+    except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in expand_character)
         raise HTTPException(status_code=502, detail=f"Expansion failed: {exc}")
     return CharacterExpandResponse(
         character_id=character_id,
@@ -1309,19 +1524,27 @@ async def expand_character(
     "/characters/{character_id}/versions",
     response_model=CharacterExpandResponse,
 )
-async def create_character_version(character_id: str, body: CharacterVersionCreateRequest) -> CharacterExpandResponse:
+async def create_character_version(
+    character_id: str,
+    body: CharacterVersionCreateRequest,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> CharacterExpandResponse:
     """Create (or fetch) a per-universe incarnation of the character."""
-    return await expand_character(character_id, body)
+    return await expand_character(character_id, body=body, principal=principal, db=db)
 
 
 @router.get(
     "/characters/{character_id}/versions",
     response_model=list[CharacterVersion],
 )
-async def list_character_versions(character_id: str) -> list[CharacterVersion]:
+async def list_character_versions(
+    character_id: str, principal: Principal = Depends(get_current_user)
+) -> list[CharacterVersion]:
     """List all per-universe incarnations of a character (newest first)."""
     from .character_storage import list_versions
 
+    await require_character_owner(principal, character_id)
     if not _get_character_doc(character_id):
         raise HTTPException(status_code=404, detail="Character not found")
     return [CharacterVersion(**v) for v in list_versions(character_id)]
@@ -1331,15 +1554,23 @@ async def list_character_versions(character_id: str) -> list[CharacterVersion]:
     "/characters/{character_id}/versions/{universe_id}",
     status_code=204,
 )
-async def delete_character_version(character_id: str, universe_id: str) -> None:
+async def delete_character_version(
+    character_id: str,
+    universe_id: str,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> None:
     """Tear down a Character Version (deletes the EntityInstance + NPCProfile)."""
     from . import character_conversation as cc
 
+    await require_character_owner(principal, character_id)
     if not _get_character_doc(character_id):
         raise HTTPException(status_code=404, detail="Character not found")
     try:
         ok = await cc.delete_incarnation(character_id, universe_id)
-    except Exception as exc:
+    except (QuotaExceededError, OwnerViolationError):
+        raise
+    except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in delete_character_version)
         raise HTTPException(status_code=502, detail=f"Delete failed: {exc}")
     if not ok:
         raise HTTPException(status_code=404, detail="Version not found")
@@ -1350,7 +1581,7 @@ async def delete_character_version(character_id: str, universe_id: str) -> None:
     response_model=dict,
 )
 # reason: FastAPI/Pydantic v2 returns Any for dynamic model attributes; mypy can't narrow without explicit Annotated[]
-async def get_character_profile(character_id: str) -> dict:  # type: ignore
+async def get_character_profile(character_id: str, principal: Principal = Depends(get_current_user)) -> dict:  # type: ignore
     """Return the NPCProfile doc for the character's default incarnation.
 
     Read-only introspection — primarily used by e2e property tests and
@@ -1358,6 +1589,7 @@ async def get_character_profile(character_id: str) -> dict:  # type: ignore
     """
     from monitor_data.tools.mongodb_tools import mongodb_get_npc_profile
 
+    await require_character_owner(principal, character_id)
     if not _get_character_doc(character_id):
         raise HTTPException(status_code=404, detail="Character not found")
     # Ensure backing entity exists; don't auto-provision (read-only).
@@ -1371,7 +1603,9 @@ async def get_character_profile(character_id: str) -> dict:  # type: ignore
         )
     try:
         profile = mongodb_get_npc_profile(UUID(entity_id))
-    except Exception as exc:
+    except (QuotaExceededError, OwnerViolationError):
+        raise
+    except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in get_character_profile)
         raise HTTPException(status_code=502, detail=f"Mongo read failed: {exc}")
     if profile is None:
         raise HTTPException(status_code=404, detail="NPCProfile not found in MongoDB")
@@ -1382,7 +1616,10 @@ async def get_character_profile(character_id: str) -> dict:  # type: ignore
 
 @router.post("/characters/{character_id}/conversations", response_model=ConversationStartResponse)
 async def start_character_conversation(
-    character_id: str, body: ConversationStartRequest | None = None
+    character_id: str,
+    body: ConversationStartRequest | None = None,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
 ) -> ConversationStartResponse:
     """Open a story-less conversatory session.
 
@@ -1391,15 +1628,20 @@ async def start_character_conversation(
     """
     from . import character_conversation as cc
 
+    await require_character_owner(principal, character_id)
     if not _get_character_doc(character_id):
         raise HTTPException(status_code=404, detail="Character not found")
     target_universe = body.universe_id if body else None
+    if target_universe:
+        await require_universe_owner(db, principal, target_universe)
     persona_id = body.persona_character_id if body else None
     try:
         result = await cc.start_conversation(character_id, target_universe, persona_character_id=persona_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
+    except (QuotaExceededError, OwnerViolationError):
+        raise
+    except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in start_character_conversation)
         raise HTTPException(status_code=502, detail=f"Could not start conversation: {exc}")
     return ConversationStartResponse(**result)
 
@@ -1409,7 +1651,10 @@ async def start_character_conversation(
     response_model=ConversationReply,
 )
 async def send_character_message(
-    character_id: str, conversation_id: str, body: ConversationSendRequest
+    character_id: str,
+    conversation_id: str,
+    body: ConversationSendRequest,
+    principal: Principal = Depends(get_current_user),
 ) -> ConversationReply:
     """Send one line; return the character's reply + emotional/relationship read.
 
@@ -1431,14 +1676,18 @@ async def send_character_message(
             status_code=409,
             detail="Conversation is no longer active. Start a new one.",
         )
-    except Exception as exc:
+    except (QuotaExceededError, OwnerViolationError):
+        raise
+    except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in send_character_message)
         raise HTTPException(status_code=502, detail=f"Reply failed: {exc}")
     return ConversationReply(**reply)
 
 
 @router.post("/characters/{character_id}/conversations/{conversation_id}/end")
 # reason: FastAPI/Pydantic v2 returns Any for dynamic model attributes; mypy can't narrow without explicit Annotated[]
-async def end_character_conversation(character_id: str, conversation_id: str) -> dict:  # type: ignore
+async def end_character_conversation(
+    character_id: str, conversation_id: str, principal: Principal = Depends(get_current_user)
+) -> dict:  # type: ignore
     """Close a conversatory session (persist working state + stage proposals).
 
     If the loop was lost to a backend restart, it is rebuilt from the
@@ -1454,6 +1703,7 @@ async def redistill_character_conversation(
     character_id: str,
     conversation_id: str,
     force: bool = False,
+    principal: Principal = Depends(get_current_user),
     # reason: FastAPI/Pydantic v2 returns Any for dynamic model attributes; mypy can't narrow without explicit Annotated[]
 ) -> dict:  # type: ignore
     """Rebuild episodic event proposals from the persisted transcript.
@@ -1476,10 +1726,12 @@ async def redistill_character_conversation(
 async def list_character_conversations(
     character_id: str,
     limit: int = Query(default=20, ge=1, le=100),
+    principal: Principal = Depends(get_current_user),
 ) -> list[ConversationSummary]:
     """List past conversatory sessions for this character (newest first)."""
     from . import character_conversation as cc
 
+    await require_character_owner(principal, character_id)
     char = _get_character_doc(character_id)
     if not char:
         raise HTTPException(status_code=404, detail="Character not found")
@@ -1677,9 +1929,14 @@ async def create_character_relationship(
     rel_type: str,
     # reason: FastAPI dependency-injected query/body parameter typed as `dict | None`; mypy can't model the framework's runtime parsing without Annotated[]
     properties: dict | None = None,  # type: ignore
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
     # reason: FastAPI/Pydantic v2 returns Any for dynamic model attributes; mypy can't narrow without explicit Annotated[]
 ) -> dict:  # type: ignore
-    """Create a relationship between two characters in Neo4j."""
+    """Create a relationship between two characters in Neo4j.
+
+    Both characters must be owned by the caller (foreign → 404)."""
+    await require_entities_owner(db, principal, [from_id, to_id])
     from monitor_data.tools.neo4j_tools.entities import (
         neo4j_create_character_relationship,
     )
@@ -1739,12 +1996,18 @@ class EdgeCreateRequest(BaseModel):
 
 @router.post("/entities/edges", status_code=201)
 # reason: FastAPI/Pydantic v2 returns Any for dynamic model attributes; mypy can't narrow without explicit Annotated[]
-async def create_edge(body: EdgeCreateRequest) -> dict:  # type: ignore
+async def create_edge(
+    body: EdgeCreateRequest,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> dict:  # type: ignore
     """Create a relationship edge between two canon entities (M-37).
 
     Drawn by dragging between nodes on the graph; ``category`` is inferred from
     ``rel_type`` when omitted. Writes via the CanonKeeper-authority data tool.
+    Both entities must live in a universe the caller owns.
     """
+    await require_entities_owner(db, principal, [body.from_id, body.to_id])
     from monitor_data.schemas.relationships import (
         RelationshipCategory,
         RelationshipCreate,
@@ -1900,12 +2163,20 @@ def _http_for_value_error(exc: ValueError) -> HTTPException:
 
 
 @router.post("/entities/{universe_id}/facts", status_code=201)
-async def create_fact(universe_id: UUID, body: FactCreateRequest) -> dict[str, Any]:
+async def create_fact(
+    universe_id: UUID,
+    body: FactCreateRequest,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> dict[str, Any]:
     """Create a fact in a universe (F2-2).
 
     Writes through the data layer's CanonKeeper-authority fact tool — the
     same direct-write precedent as single-entity create (``POST /entities``).
+    Entities referenced by the fact must live in a universe the caller owns.
     """
+    await require_universe_owner(db, principal, universe_id)
+    await require_entities_owner(db, principal, body.entity_ids or [])
     from monitor_data.schemas.facts import FactCreate
     from monitor_data.tools.neo4j_tools.facts import neo4j_create_fact
 
@@ -1986,8 +2257,14 @@ async def delete_fact(fact_id: UUID, force: bool = False) -> dict[str, Any]:
 
 
 @router.post("/entities/{universe_id}/axioms", status_code=201)
-async def create_axiom(universe_id: UUID, body: AxiomCreateRequest) -> dict[str, Any]:
+async def create_axiom(
+    universe_id: UUID,
+    body: AxiomCreateRequest,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> dict[str, Any]:
     """Create an axiom (ontological world truth) in a universe (F2-2)."""
+    await require_universe_owner(db, principal, universe_id)
     from monitor_data.schemas.facts import AxiomCreate
     from monitor_data.tools.neo4j_tools.facts import neo4j_create_axiom
 
@@ -2070,7 +2347,7 @@ async def create_event(universe_id: UUID, body: EventCreateRequest) -> dict[str,
     from monitor_data.schemas.proposed_changes import ProposedChangeCreate
     from monitor_data.tools.mongodb_tools.proposals import mongodb_create_proposed_change
 
-    payload = body.model_dump(exclude={"universe_id"})
+    payload = body.model_dump(mode="json", exclude={"universe_id"})
     payload["universe_id"] = str(universe_id)
     payload["operation"] = "create"
 
@@ -2111,14 +2388,15 @@ async def list_events(
         scope=scope,
         start_after=start_after,
         start_before=start_before,
+        limit=limit,
+        offset=offset,
     )
     try:
-        # reason: neo4j_list_events signature accepts only `filters: EventFilter | None` and returns `list[EventResponse]`; caller passes unsupported `limit`/`offset` kwargs and unpacks a single list into `(items, total)`
-        items, total = neo4j_list_events(filters, limit=limit, offset=offset)  # type: ignore
+        events = neo4j_list_events(filters)
         return {
-            # reason: list-comprehension of `i.model_dump(mode="json")` produces `list[dict[str, Any]]`; Pydantic's `model_dump` return type is Any, so the dict-literal entry has to be suppressed without Annotated[]
-            "items": [i.model_dump(mode="json") for i in items],  # type: ignore
-            "total": total,
+            "items": [event.model_dump(mode="json") for event in events],
+            # The tool returns a page without a count: this is the rows seen so far.
+            "total": offset + len(events),
             "limit": limit,
             "offset": offset,
         }
@@ -2135,7 +2413,7 @@ async def update_event(event_id: UUID, body: EventUpdate) -> dict[str, Any]:
     from monitor_data.schemas.proposed_changes import ProposedChangeCreate
     from monitor_data.tools.mongodb_tools.proposals import mongodb_create_proposed_change
 
-    payload = body.model_dump(exclude_unset=True)
+    payload = body.model_dump(mode="json", exclude_unset=True)
     payload["event_id"] = str(event_id)
     payload["operation"] = "update"
 
@@ -2220,6 +2498,8 @@ async def batch_create_entities(
 async def batch_update_entities(
     # reason: FastAPI body parameter typed as bare `dict`; mypy rejects dynamic body schemas without an Annotated[Body(), ...] wrapping
     body: dict,  # type: ignore
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
     # reason: FastAPI/Pydantic v2 returns Any for dynamic model attributes; mypy can't narrow without explicit Annotated[]
 ) -> dict:  # type: ignore
     """Update multiple entities in a single operation.
@@ -2240,6 +2520,12 @@ async def batch_update_entities(
         request = EntityBatchUpdateRequest(**body)
     except Exception as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    # The ids sit inside the body's list, out of the router guard's sight:
+    # every one must be an entity in a universe the caller owns (all-or-nothing).
+    await require_entities_owner(
+        db, principal, [i["entity_id"] for i in request.updates if isinstance(i.get("entity_id"), (str, UUID))]
+    )
 
     updates = []
     for item in request.updates:
@@ -2289,8 +2575,7 @@ async def batch_delete_entities(
         result = neo4j_batch_delete_entities(
             entity_ids=request.entity_ids,
             force=request.force,
-            # reason: Pydantic request model attribute `continue_on_error` is typed `bool` but data-layer tool expects `bool | None`; dynamic attribute type can't be narrowed without Annotated[]
-            continue_on_error=request.continue_on_error,  # type: ignore
+            continue_on_error=request.continue_on_error,
         )
         return result
     except ValueError as exc:
@@ -2352,8 +2637,10 @@ async def list_character_sheets(
     is_active: bool | None = None,
     limit: int = 20,
     offset: int = 0,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
 ) -> CharacterSheetListResponse:
-    """List character sheets with optional filters."""
+    """List the caller's character sheets with optional filters."""
     from monitor_data.tools.mongodb_tools.character_sheets import (
         mongodb_list_character_sheets,
     )
@@ -2365,7 +2652,9 @@ async def list_character_sheets(
             is_active_bool = is_active
     else:
         is_active_bool = None
+    owned = await owned_entity_ids(db, principal)
     params = CharacterSheetFilter(
+        entity_ids=None if owned is None else [UUID(i) for i in owned],
         entity_id=entity_id,
         game_system_id=game_system_id,
         is_active=is_active_bool,

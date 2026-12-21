@@ -6,9 +6,15 @@ all use the same curated scenarios for comparison runs.
 
 from __future__ import annotations
 
+import structlog
+
 import json
 from pathlib import Path
 from typing import Any
+
+from monitor_data.tenancy import game_system_scope
+
+log = structlog.get_logger()
 
 _BENCHMARK_SYSTEM_FALLBACKS: dict[str, list[str]] = {
     "death in space": ["Narrative Weighted", "Narrative Pure"],
@@ -89,15 +95,15 @@ def resolve_playtest_benchmarks(*, include_scripted_turns: bool = True) -> list[
         from monitor_data.tools.mongodb_tools import _ensure_builtin_systems_seeded
 
         _ensure_builtin_systems_seeded()
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in resolve_playtest_benchmarks)
+        log.debug("builtin systems seeding failed during benchmark defaults", exc_info=True)
 
     try:
         from monitor_data.db.mongodb import get_mongodb_client
 
         mdb = get_mongodb_client()
         collection = mdb.get_collection("game_systems")
-    except Exception:
+    except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure (in resolve_playtest_benchmarks)
         collection = None
 
     resolved_rows: dict[str, dict[str, Any]] = {}
@@ -112,12 +118,12 @@ def resolve_playtest_benchmarks(*, include_scripted_turns: bool = True) -> list[
         if names:
             try:
                 for row in collection.find(
-                    {"name": {"$in": sorted(names)}},
+                    {"name": {"$in": sorted(names)}, **game_system_scope()},
                     {"_id": 0, "system_id": 1, "name": 1, "core_mechanic": 1, "is_builtin": 1},
                 ):
                     if row.get("name"):
                         resolved_rows[str(row["name"])] = row
-            except Exception:
+            except Exception:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in resolve_playtest_benchmarks)
                 # Best-effort metadata attach: a dead MongoDB must not break
                 # benchmark resolution (cursor iteration is what actually dials).
                 resolved_rows = {}

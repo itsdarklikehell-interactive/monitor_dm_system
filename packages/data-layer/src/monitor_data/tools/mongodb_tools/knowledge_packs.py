@@ -38,6 +38,7 @@ from monitor_data.schemas.knowledge_packs import (
     SectionSummaryArtifact,
     SourceMindscapeArtifact,
 )
+from monitor_data.tenancy import assert_owner_match, assert_universe_write
 
 log = structlog.get_logger()
 # =============================================================================
@@ -50,6 +51,7 @@ def _convert_knowledge_pack_doc(doc: dict[str, Any]) -> KnowledgePackResponse:
     return KnowledgePackResponse(
         id=doc["_id"],
         pack_id=UUID(doc["pack_id"]),
+        owner_id=doc.get("owner_id"),
         name=doc["name"],
         description=doc.get("description", ""),
         # [G-2] Round-trip the verbatim authored intro (None for older packs).
@@ -88,6 +90,17 @@ def _convert_knowledge_pack_doc(doc: dict[str, Any]) -> KnowledgePackResponse:
     )
 
 
+def _extraction_provenance() -> dict[str, Any]:
+    """Snapshot of the active NLP backend and label set (import deferred to
+    avoid a tools-package import cycle at module load)."""
+    try:
+        from monitor_data.tools.nlp_tools import nlp_active_backend
+
+        return nlp_active_backend()
+    except Exception:  # noqa: BLE001  # reason: provenance is best-effort; never block pack creation
+        return {"configured_backend": None, "active_backend": None, "fallback": None}
+
+
 def mongodb_create_knowledge_pack(params: KnowledgePackCreate) -> KnowledgePackResponse:
     """
     Create a new knowledge pack.
@@ -105,11 +118,17 @@ def mongodb_create_knowledge_pack(params: KnowledgePackCreate) -> KnowledgePackR
     mongodb = get_mongodb_client()
     packs_collection = mongodb.get_collection("knowledge_packs")
 
+    # Owner-stamped creates must target the acting owner (ownerless creates
+    # stay allowed: agent/ingestion paths stamp the owner afterwards).
+    if params.owner_id is not None:
+        assert_owner_match(resource="knowledge_pack", direct_owner_id=params.owner_id)
+
     now = datetime.now(UTC)
     pack_id = params.pack_id or uuid4()
 
     doc = {
         "pack_id": str(pack_id),
+        "owner_id": params.owner_id,
         "name": params.name,
         "description": params.description,
         # [G-2] Persist the verbatim authored intro (None on packs without one;
@@ -121,7 +140,7 @@ def mongodb_create_knowledge_pack(params: KnowledgePackCreate) -> KnowledgePackR
         "source_document_ids": [str(d) for d in params.source_document_ids],
         "ingestion_job_id": str(params.ingestion_job_id) if params.ingestion_job_id else None,
         "tags": params.tags,
-        "parent_pack_ids": params.parent_pack_ids,
+        "parent_pack_ids": [str(p) for p in params.parent_pack_ids],
         "axioms": [a.model_dump(mode="json") for a in params.axioms],
         "entity_archetypes": [e.model_dump(mode="json") for e in params.entity_archetypes],
         "lore_facts": [f.model_dump(mode="json") for f in params.lore_facts],
@@ -141,6 +160,9 @@ def mongodb_create_knowledge_pack(params: KnowledgePackCreate) -> KnowledgePackR
         "section_summaries": [s.model_dump(mode="json") for s in params.section_summaries],
         "source_mindscape": params.source_mindscape.model_dump(mode="json") if params.source_mindscape else None,
         "applied_to": [],
+        # Extraction provenance: which NLP backend + label set produced this
+        # pack's entities (gliner vs spacy fallback), for reproducibility.
+        "extraction": _extraction_provenance(),
         "created_at": now,
         "updated_at": None,
     }
@@ -187,6 +209,10 @@ def mongodb_update_knowledge_pack(pack_id: UUID, params: KnowledgePackUpdate) ->
     """
     mongodb = get_mongodb_client()
     packs_collection = mongodb.get_collection("knowledge_packs")
+
+    existing_doc = packs_collection.find_one({"pack_id": str(pack_id)})
+    if isinstance(existing_doc, dict):
+        assert_owner_match(resource="knowledge_pack", direct_owner_id=existing_doc.get("owner_id"))
 
     update_fields: dict[str, Any] = {"updated_at": datetime.now(UTC)}
     if params.name is not None:
@@ -237,7 +263,7 @@ def mongodb_update_knowledge_pack(pack_id: UUID, params: KnowledgePackUpdate) ->
     if getattr(params, "system_name", None) is not None:
         update_fields["system_name"] = getattr(params, "system_name", None)
     if getattr(params, "parent_pack_ids", None) is not None:
-        update_fields["parent_pack_ids"] = getattr(params, "parent_pack_ids", [])
+        update_fields["parent_pack_ids"] = [str(p) for p in getattr(params, "parent_pack_ids", [])]
 
     doc = packs_collection.find_one_and_update(
         {"pack_id": str(pack_id)},
@@ -271,6 +297,8 @@ def mongodb_list_knowledge_packs(params: KnowledgePackFilter) -> KnowledgePackLi
         query["status"] = params.status.value
     if params.tag:
         query["tags"] = params.tag
+    if params.owner_id:
+        query["owner_id"] = params.owner_id
 
     total = packs_collection.count_documents(query)
     cursor = packs_collection.find(query).sort("created_at", -1).skip(params.offset).limit(params.limit)
@@ -302,6 +330,9 @@ def mongodb_delete_knowledge_pack(pack_id: UUID, *, soft: bool = True) -> bool:
     """
     mongodb = get_mongodb_client()
     packs_collection = mongodb.get_collection("knowledge_packs")
+    existing_doc = packs_collection.find_one({"pack_id": str(pack_id)})
+    if isinstance(existing_doc, dict):
+        assert_owner_match(resource="knowledge_pack", direct_owner_id=existing_doc.get("owner_id"))
     if soft:
         update_result = packs_collection.update_one(
             {"pack_id": str(pack_id)},
@@ -355,6 +386,9 @@ def mongodb_apply_knowledge_pack(pack_id: UUID, params: ApplyKnowledgePackReques
         raise ValueError(f"KnowledgePack {pack_id} not found")
 
     pack = _convert_knowledge_pack_doc(pack_doc)
+    assert_owner_match(resource="knowledge_pack_apply", direct_owner_id=pack.owner_id)
+    if params.universe_id is not None:
+        assert_universe_write(params.universe_id, resource="knowledge_pack_apply")
     if pack.status not in (KnowledgePackStatus.READY, KnowledgePackStatus.APPLIED):
         raise ValueError(
             f"KnowledgePack {pack_id} is in status '{pack.status.value}' — only READY or APPLIED packs can be applied"
@@ -409,7 +443,7 @@ def mongodb_apply_knowledge_pack(pack_id: UUID, params: ApplyKnowledgePackReques
                 high_severity=contradiction_result.high_severity_count,
                 critical=contradiction_result.critical_severity_count,
             )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in mongodb_apply_knowledge_pack)
         # Contradiction detection is advisory — never block apply on its failure
         log.warning("contradiction_detection_failed", pack_id=str(pack_id), error=str(exc))
 
@@ -787,6 +821,20 @@ def mongodb_apply_knowledge_pack(pack_id: UUID, params: ApplyKnowledgePackReques
             proposals_created += 1
 
     if proposal_docs:
+        source_doc_id = str(pack.source_document_ids[0]) if pack.source_document_ids else None
+        effective_story_id = params.story_id
+        if effective_story_id is None:
+            job_id_raw = pack_doc.get("ingestion_job_id")
+            if job_id_raw:
+                job_doc = mongodb.get_collection("ingestion_jobs").find_one({"job_id": str(job_id_raw)})
+                if job_doc and job_doc.get("story_id"):
+                    effective_story_id = UUID(str(job_doc["story_id"]))
+        for doc in proposal_docs:
+            doc.setdefault("pack_id", str(pack_id))
+            if source_doc_id and not doc.get("source_document_id"):
+                doc["source_document_id"] = source_doc_id
+            if effective_story_id is not None:
+                doc["story_id"] = str(effective_story_id)
         proposals_collection.insert_many(proposal_docs)
 
     # Record this application on the pack
@@ -837,3 +885,101 @@ def mongodb_apply_knowledge_pack(pack_id: UUID, params: ApplyKnowledgePackReques
             else None
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Publish gate + public gallery (reusable base worlds)
+# ---------------------------------------------------------------------------
+
+#: Minimum completeness score for a pack to be publishable as a base world.
+PUBLISH_MIN_SCORE = 0.5
+
+
+def mongodb_pack_quality_report(
+    pack_id: UUID | str,
+    min_score: float = PUBLISH_MIN_SCORE,
+) -> dict[str, Any]:
+    """Quality report gating publication of a knowledge pack as a base world.
+
+    Combines the completeness score (pack_completeness) with the pack's
+    lifecycle status and its extraction provenance. A pack is publishable when
+    it is READY/APPLIED and its completeness score meets ``min_score``.
+    """
+    from monitor_data.tools.pack_completeness import compute_knowledge_pack_completeness
+
+    uid = UUID(str(pack_id))
+    pack = mongodb_get_knowledge_pack(uid)
+    if not pack:
+        raise ValueError(f"KnowledgePack {pack_id} not found")
+
+    completeness = compute_knowledge_pack_completeness(pack)
+    reasons: list[str] = []
+    if pack.status in (KnowledgePackStatus.PENDING, KnowledgePackStatus.FAILED):
+        reasons.append(f"pack status is {pack.status.value} (extraction not finished/failed)")
+    if pack.status == KnowledgePackStatus.ARCHIVED:
+        reasons.append("pack is archived")
+    if completeness.overall_score < min_score:
+        reasons.append(f"completeness {completeness.overall_score:.2f} below publish threshold {min_score:.2f}")
+
+    # Raw doc carries the extraction provenance written at creation time.
+    raw = get_mongodb_client().get_collection("knowledge_packs").find_one({"pack_id": str(uid)})
+    extraction = (raw or {}).get("extraction")
+
+    return {
+        "pack_id": str(uid),
+        "pack_name": pack.name,
+        "status": pack.status.value,
+        "overall_score": completeness.overall_score,
+        "overall_status": completeness.overall_status,
+        "categories": completeness.categories.model_dump(mode="json"),
+        "recommendations": list(getattr(completeness, "recommendations", []) or []),
+        "extraction": extraction,
+        "publishable": not reasons,
+        "reasons": reasons,
+    }
+
+
+def mongodb_publish_knowledge_pack(
+    pack_id: UUID | str,
+    min_score: float = PUBLISH_MIN_SCORE,
+) -> dict[str, Any]:
+    """Publish a knowledge pack to the public gallery (reusable base world).
+
+    Runs the quality gate first; raises ValueError when the pack is not
+    publishable. Sets status=PUBLISHED and stamps published_at.
+    """
+    uid = UUID(str(pack_id))
+    existing = get_mongodb_client().get_collection("knowledge_packs").find_one({"pack_id": str(uid)})
+    if isinstance(existing, dict):
+        assert_owner_match(resource="knowledge_pack", direct_owner_id=existing.get("owner_id"))
+    report = mongodb_pack_quality_report(uid, min_score=min_score)
+    if not report["publishable"]:
+        raise ValueError("Pack not publishable: " + "; ".join(report["reasons"]))
+
+    now = datetime.now(UTC)
+    mongodb = get_mongodb_client()
+    coll = mongodb.get_collection("knowledge_packs")
+    coll.update_one(
+        {"pack_id": str(uid)},
+        {"$set": {"status": KnowledgePackStatus.PUBLISHED.value, "published_at": now, "updated_at": now}},
+    )
+    doc = coll.find_one({"pack_id": str(uid)})
+    assert doc is not None  # we just updated it
+    return {"report": report, "pack": _convert_knowledge_pack_doc(dict(doc))}
+
+
+def mongodb_list_published_packs(limit: int = 30) -> list[KnowledgePackResponse]:
+    """List packs published to the public gallery (status=PUBLISHED)."""
+    safe_limit = max(1, min(int(limit), 100))
+    result = mongodb_list_knowledge_packs(
+        KnowledgePackFilter(status=KnowledgePackStatus.PUBLISHED, tag=None, limit=safe_limit)
+    )
+    return list(result.packs)
+
+
+def mongodb_set_knowledge_pack_owner(pack_id: UUID | str, owner_id: str) -> None:
+    """Stamp the owning user on a pack (called by the router at creation)."""
+    # The stamp must name the acting owner — never a foreign user.
+    assert_owner_match(resource="knowledge_pack", direct_owner_id=owner_id)
+    mongodb = get_mongodb_client()
+    mongodb.get_collection("knowledge_packs").update_one({"pack_id": str(pack_id)}, {"$set": {"owner_id": owner_id}})

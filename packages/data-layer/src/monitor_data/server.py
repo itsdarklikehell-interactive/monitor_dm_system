@@ -38,6 +38,7 @@ from monitor_data.middleware import (
     log_tool_call,
     validate_tool_input,
 )
+from monitor_data.tenancy import OwnerViolationError
 
 # Import all tool modules
 from monitor_data.tools import ingest_tools, mongodb_tools, neo4j_tools, qdrant_tools
@@ -69,6 +70,7 @@ def discover_tools() -> None:
         (mongodb_tools, "mongodb_"),
         (qdrant_tools, "qdrant_"),
         (ingest_tools, "ingest_"),
+        (ingest_tools, "minio_"),
     ]
 
     for module, prefix in modules:
@@ -159,7 +161,7 @@ def extract_tool_schema(func: Callable[..., Any]) -> dict[str, Any]:
 
         return schema
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in extract_tool_schema)
         logger.error(f"Failed to extract schema for {func.__name__}: {e}")
         # Return minimal schema as fallback
         return {"type": "object"}
@@ -346,6 +348,24 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
 
             return [TextContent(type="text", text=result_text)]
 
+        except OwnerViolationError as e:
+            # Ownership refusals propagate typed (OwnerViolationError) so
+            # agent code — BaseAgent.call_tool first — can distinguish a
+            # tenancy refusal from a generic tool failure. Every other tool
+            # error keeps the pre-existing "Error executing tool: ..." string
+            # contract below; the failure is still logged either way.
+            logger.error(f"Tool ownership refusal for '{name}': {e}", exc_info=True)
+            log_tool_call(
+                name,
+                agent_type,
+                agent_id,
+                arguments,
+                success=False,
+                error_message=str(e),
+                execution_time_ms=timer.elapsed_ms,
+            )
+            raise
+
         except Exception as e:
             # Log unexpected errors
             logger.error(f"Tool execution error for '{name}': {e}", exc_info=True)
@@ -389,7 +409,7 @@ async def main() -> None:
         logger.info(f"Health status: {health['overall_status']}")
         for component, status in health["components"].items():
             logger.info(f"  {component}: {status['status']}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in main)
         logger.warning(f"Health check failed: {e}")
 
     # Run server with STDIO transport

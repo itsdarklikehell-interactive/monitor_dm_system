@@ -23,10 +23,14 @@ Grouping:
 
 from __future__ import annotations
 
+import structlog
+
 import logging
 import re
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
+
+log = structlog.get_logger()
 
 
 logger = logging.getLogger(__name__)
@@ -91,6 +95,21 @@ def map_action_type(raw_action_type: str, raw_intent_type: str, user_input: str)
 # =============================================================================
 # RESOURCE NORMALIZATION & DELTA APPLICATION
 # =============================================================================
+
+
+def _derived_resource_values(game_context: dict[str, Any], base_stats: dict[str, Any]) -> dict[str, int]:
+    """Starting resource amounts from the system's ``calculation`` formulas.
+
+    Best-effort: a system the runtime cannot load, or a formula it cannot
+    evaluate, simply contributes nothing.
+    """
+    try:
+        from monitor_agents.game_system import GameSystemRuntime
+
+        stats = {str(key).upper(): coerce_int(value) for key, value in (base_stats or {}).items()}
+        return dict(GameSystemRuntime(game_context).derive_resources(stats))
+    except Exception:  # noqa: BLE001  # reason: seeding degrades to the declared defaults (in _derived_resource_values)
+        return {}
 
 
 def normalise_resource_value(name: str, value: Any, default: Any = 0) -> dict[str, Any]:
@@ -200,6 +219,7 @@ def seed_actor_state(
     if isinstance(res_source, dict):
         resources = {str(key): normalise_resource_value(str(key), value, value) for key, value in res_source.items()}
 
+    derived = _derived_resource_values(game_context, base_stats)
     for resource_def in list(game_context.get("resources") or []):
         if not isinstance(resource_def, dict):
             continue
@@ -209,6 +229,12 @@ def seed_actor_state(
             resource_def.get("default_value")
             or resource_def.get("starting_value")
             or resource_def.get("max_value")
+            # Most systems give a resource's starting amount as its
+            # ``calculation`` ("3", "10 + Grit_modifier"); without this the
+            # Narrative Weighted Stress/Momentum seeded as 0/0 (live 2026-12-01).
+            or derived.get(label)
+            or derived.get(abbr)
+            or derived.get(abbr.upper())
             or 0
         )
         existing_key = next(
@@ -361,6 +387,13 @@ async def _analyze_narrative_conditions(
 ) -> list[str]:
     """Derive condition tags from success level, effects, and game-system triggers."""
     condition_tags: list[str] = []
+    # Match triggers against what happened this turn. The event used to be the
+    # bare label "success_level:success", whose embedding sits ~0.43 from short
+    # triggers like "divine favor" and "magical speed" (above the 0.40 cut),
+    # so every success applied "blessed" and "hasted" (live 2026-12-01).
+    turn_text = (combined_text or "").strip()
+    if not turn_text:
+        return condition_tags
 
     # Check game system condition triggers (e.g. Frenzy at Hunger >= 5)
     if game_context:
@@ -369,7 +402,7 @@ async def _analyze_narrative_conditions(
 
             gsr = GameSystemRuntime(game_context)
             triggered = await gsr.check_condition_triggers(
-                event=f"success_level:{success_level}",
+                event=f"{success_level.replace('_', ' ')}: {turn_text[:1500]}",
                 context={
                     "track_values": {
                         name: snap.get("current", 0) + deltas_so_far.get(name, 0)
@@ -384,8 +417,8 @@ async def _analyze_narrative_conditions(
                 cond_name = cond.get("name", "")
                 if cond_name:
                     condition_tags.append(cond_name.lower().replace(" ", "_"))
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _analyze_narrative_conditions)
+            log.debug("condition tag extraction failed", exc_info=True)
     return condition_tags
 
 
@@ -552,8 +585,8 @@ def canonical_state_tags(
                     tag = _tagify_effect(depleted)
                     if tag:
                         add_tags.append(tag)
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in canonical_state_tags)
+            log.debug("effect tag extraction failed", exc_info=True)
 
     # Condition tags are already system-derived; pass them through directly.
     for tag in condition_tags:
@@ -598,6 +631,7 @@ def parse_entity_tags(narrative_text: str) -> list[dict[str, str]]:
     signal: the Narrator itself marks an entity's structural weight at
     generation time, rather than a second-pass classifier inferring it
     from prose alone. Returns one dict per tagged mention:
+
     ``{"name": str, "promotion_intent": "anchor" | "flavor"}``.
     """
     return [

@@ -31,7 +31,7 @@ console = Console()
 
 async def _gather_doctor_report(*, force: bool) -> dict[str, Any]:
     from monitor_data.db.mongodb import get_mongodb_client
-    from monitor_data.retrieval.embedding_health import get_embedding_health_checker
+    from monitor_data.retrieval import default_retrieval_service
 
     report: dict[str, Any] = {}
 
@@ -47,7 +47,7 @@ async def _gather_doctor_report(*, force: bool) -> dict[str, Any]:
             report["pairs"] = [pair.to_dict()] if pair is not None else []
         finally:
             await pg.close()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: records error in diagnostic/batch response (in _gather_doctor_report)
         report["pairs_error"] = str(exc)
 
     # Provider collection (Postgres)
@@ -71,17 +71,12 @@ async def _gather_doctor_report(*, force: bool) -> dict[str, Any]:
                 }
             )
         report["providers"] = providers
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: records error in diagnostic/batch response (in _gather_doctor_report)
         report["providers_error"] = str(exc)
 
     # Embedding health (cheap cached or fresh probe)
     try:
-        checker = get_embedding_health_checker()
-        if force:
-            status = await checker.verify(force=True)
-        else:
-            cached = checker.last_cached_status()
-            status = cached if cached is not None else await checker.verify()
+        status = await default_retrieval_service().embedding_health(force=force)
         report["embedding_health"] = {
             "healthy": status.healthy,
             "model": status.model,
@@ -89,7 +84,7 @@ async def _gather_doctor_report(*, force: bool) -> dict[str, Any]:
             "vector_dim": status.vector_dim,
             "detail": status.detail,
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: records error in diagnostic/batch response (in _gather_doctor_report)
         report["embedding_health_error"] = str(exc)
 
     # Ingestion queue
@@ -106,7 +101,7 @@ async def _gather_doctor_report(*, force: bool) -> dict[str, Any]:
             "completed": completed,
             "pending": pending,
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: records error in diagnostic/batch response (in _gather_doctor_report)
         report["jobs_error"] = str(exc)
 
     return report

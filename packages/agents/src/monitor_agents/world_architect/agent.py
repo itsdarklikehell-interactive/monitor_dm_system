@@ -24,6 +24,8 @@ Pipeline per turn:
 
 from __future__ import annotations
 
+import structlog
+
 import json
 import logging
 import re
@@ -42,6 +44,8 @@ from monitor_agents.utils.world_profile_support import (
     build_world_profile,
     render_world_profile_context,
 )
+
+log = structlog.get_logger()
 
 logger = logging.getLogger(__name__)
 
@@ -99,8 +103,8 @@ class WorldArchitect(BaseAgent):
                 from monitor_data.tools.mongodb_tools import mongodb_get_world_profile
 
                 prior_profile = mongodb_get_world_profile(universe_id)
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in process_turn)
+                log.debug("world profile load failed; building default profile", exc_info=True)
         world_profile = build_world_profile(
             world_summary,
             user_message=user_message,
@@ -112,7 +116,7 @@ class WorldArchitect(BaseAgent):
                 from monitor_data.tools.mongodb_tools import mongodb_upsert_world_profile
 
                 mongodb_upsert_world_profile(universe_id, world_profile)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in process_turn)
                 logger.debug("Could not persist world profile: %s", exc)
         world_profile_context = render_world_profile_context(world_profile)
         coverage_summary = world_profile.coverage_summary
@@ -254,7 +258,7 @@ class WorldArchitect(BaseAgent):
         filter_params = RandomTableFilter(universe_id=universe_id, limit=50)
         try:
             table_list = mongodb_list_random_tables(filter_params)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in seed_universe)
             logger.warning("Could not list random tables: %s", exc)
             table_list = None
 
@@ -263,7 +267,6 @@ class WorldArchitect(BaseAgent):
         # 2. Classify tables by type
         npc_tables = [t for t in tables if t.table_type == RandomTableType.NPC]
         location_tables = [t for t in tables if t.table_type == RandomTableType.LOCATION]
-        feature_tables = [t for t in tables if t.table_type == RandomTableType.FEATURE]  # type: ignore[attr-defined]
         name_tables = [t for t in tables if t.table_type == RandomTableType.NAME]
 
         def _roll_table(table_list: list[Any], default: str = "Unknown") -> dict[str, Any]:
@@ -276,14 +279,15 @@ class WorldArchitect(BaseAgent):
                         "description": f"Generated from {tbl.name}: {result.get('value', default)}",
                         "source_table": tbl.name,
                     }
-                except Exception:
+                except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _roll_table)
+                    log.debug("random table roll failed; trying next table", exc_info=True)
                     continue
             return {"name": default, "description": f"Procedurally generated {default}"}
 
         # 3. Generate locations
         location_entities = []
         for i in range(location_count):
-            loc = _roll_table(location_tables + feature_tables, f"Generated Location {i + 1}")
+            loc = _roll_table(location_tables, f"Generated Location {i + 1}")
             location_entities.append(
                 {
                     "name": loc["name"],
@@ -336,7 +340,7 @@ class WorldArchitect(BaseAgent):
                         "entity_type": result.entity_type.value,
                     }
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: collects per-item errors in batch response (in _roll_table)
                 errors.append(f"Failed to create {ent['name']}: {exc}")
 
         return {
@@ -377,11 +381,11 @@ class WorldArchitect(BaseAgent):
                 relevant_tables.append(table)
 
         if not relevant_tables:
-            # Fallback to any encounter/feature tables
+            # Fallback to any encounter tables
             relevant_tables = [
                 t
                 for t in table_list.tables
-                if t.table_type in (RandomTableType.ENCOUNTER, RandomTableType.FEATURE)  # type: ignore[attr-defined]
+                if t.table_type == RandomTableType.ENCOUNTER
             ]
 
         # 2. Roll on a few tables to generate "Seeds"
@@ -391,7 +395,7 @@ class WorldArchitect(BaseAgent):
             try:
                 roll_res = mongodb_roll_on_table(UUID(table.table_id))  # type: ignore[arg-type]
                 seeds.append(roll_res)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in populate_scene_procedurally)
                 logger.warning("Failed to roll on table %s: %s", table.table_id, exc)
 
         # 3. Convert seeds to Entity Proposals
@@ -507,7 +511,7 @@ class WorldArchitect(BaseAgent):
                     for s in sources[:10]
                 ]
 
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _load_world_state)
             logger.debug("_load_world_state failed: %s", exc)
 
         return summary
@@ -595,11 +599,13 @@ class WorldArchitect(BaseAgent):
             seen_tables: set[UUID] = set()
             filters = [RandomTableFilter(universe_id=universe_id, limit=200)]
             if universe.default_game_system_id:
-                filters.append(RandomTableFilter(game_system_id=universe.default_game_system_id, limit=200))
+                filters.append(RandomTableFilter(
+                        game_system_id=universe.default_game_system_id, universe_ids=[universe_id], limit=200
+                    ))
             for table_filter in filters:
                 try:
                     table_list = mongodb_list_random_tables(table_filter)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _load_coverage_snapshot_sync)
                     logger.debug("coverage: random table listing failed: %s", exc)
                     continue
                 for table in table_list.tables:
@@ -611,10 +617,10 @@ class WorldArchitect(BaseAgent):
                 profile = mongodb_get_world_profile(universe_id)
                 if profile and profile.narrative_frame:
                     snapshot.narrative_frame_terms = list(profile.narrative_frame)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _load_coverage_snapshot_sync)
                 logger.debug("coverage: world profile lookup failed: %s", exc)
 
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _load_coverage_snapshot_sync)
             logger.debug("_load_coverage_snapshot failed: %s", exc)
 
         return snapshot
@@ -890,7 +896,7 @@ class WorldArchitect(BaseAgent):
                     if res and "id" in res:
                         newly_created["multiverse_id"] = UUID(res["id"])
                     committed += 1
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001  # reason: collects per-item errors in batch response (in _commit_proposals)
                     errors.append(f"multiverse: {exc}")
                 continue
 
@@ -923,7 +929,7 @@ class WorldArchitect(BaseAgent):
                     if res and "id" in res:
                         newly_created["universe_id"] = UUID(res["id"])
                     committed += 1
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001  # reason: collects per-item errors in batch response (in _commit_proposals)
                     errors.append(f"universe: {exc}")
                 continue
 
@@ -961,8 +967,8 @@ class WorldArchitect(BaseAgent):
                                     u_doc = neo4j_get_universe(universe_id)
                                     if u_doc:
                                         sys_name = u_doc.default_system_name or "generic"
-                                except Exception:
-                                    pass
+                                except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _commit_proposals)
+                                    log.debug("default system name lookup failed", exc_info=True)
 
                             await library.add_source(
                                 multiverse_id=m_id,
@@ -972,7 +978,7 @@ class WorldArchitect(BaseAgent):
                                 metadata={"reason": proposal.get("payload", {}).get("reason")},
                             )
                         committed += 1
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001  # reason: collects per-item errors in batch response (in _commit_proposals)
                     errors.append(f"web_fetch: {exc}")
                 continue
 
@@ -993,7 +999,7 @@ class WorldArchitect(BaseAgent):
             try:
                 await keeper._commit_to_neo4j(verdict, proposal)
                 committed += 1
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: collects per-item errors in batch response (in _commit_proposals)
                 errors.append(f"{proposal.get('summary', 'unknown')}: {exc}")
                 logger.warning("Failed to commit proposal: %s", exc)
 

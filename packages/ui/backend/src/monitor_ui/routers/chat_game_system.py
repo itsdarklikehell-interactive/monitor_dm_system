@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 try:
     _GSR_AVAILABLE = True
-except Exception:
+except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure
     _GSR_AVAILABLE = False
 
 
@@ -57,7 +57,7 @@ def resolve_universe_system_binding(universe_id: str | None) -> dict[str, Any]:
             "system_source_id": getattr(universe, "default_system_source_id", None),
             "system_name": getattr(universe, "default_system_name", None),
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in resolve_universe_system_binding)
         logger.debug("resolve_universe_system_binding failed: %s", exc)
         return {}
 
@@ -80,6 +80,7 @@ def get_game_system_doc(
         return None
     try:
         from monitor_data.db.mongodb import get_mongodb_client
+        from monitor_data.tenancy import game_system_scope
         from monitor_data.tools.mongodb_tools import mongodb_get_knowledge_pack
 
         binding = resolve_universe_system_binding(universe_id) if universe_id else {}
@@ -114,7 +115,7 @@ def get_game_system_doc(
 
         mdb = get_mongodb_client()
         col = mdb.get_collection("game_systems")
-        found = col.find_one({"system_id": resolved_system_id}, projection={"_id": 0})
+        found = col.find_one({"system_id": resolved_system_id, **game_system_scope()}, projection={"_id": 0})
         if found is not None:
             # reason: motor find_one projection Any → dict flows through the untyped `found` local; the surrounding function's dict | None return accepts Any at the call site
             return found  # type: ignore
@@ -124,7 +125,7 @@ def get_game_system_doc(
             resolved_system_id,
         )
         return None
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in get_game_system_doc)
         logger.debug("get_game_system_doc failed: %s", exc)
         return None
 
@@ -158,6 +159,6 @@ def get_benchmark_config(benchmark_id: str | None) -> dict[str, Any] | None:
         from monitor_data.defaults.playtest_benchmarks import get_playtest_benchmark
 
         return get_playtest_benchmark(benchmark_id, include_scripted_turns=True)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in get_benchmark_config)
         logger.debug("get_benchmark_config failed: %s", exc)
         return None

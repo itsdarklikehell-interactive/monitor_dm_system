@@ -17,6 +17,8 @@ modules a future step would inject them at module init time via dspy_runtime.
 
 from __future__ import annotations
 
+import structlog
+
 import json
 import textwrap
 import time
@@ -24,11 +26,14 @@ from datetime import UTC, datetime
 from typing import Any
 
 import dspy
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from monitor_data.db.postgres import get_postgres_client
+from monitor_ui.auth import require_admin
 from pydantic import BaseModel
 
-router = APIRouter()
+log = structlog.get_logger()
+
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 # ---------------------------------------------------------------------------
 # Import DSPy signatures (best-effort — agents optional dep)
@@ -236,7 +241,7 @@ async def _load_override(module_id: str) -> dict[str, Any] | None:
             return None
         # reason: json.loads returns Any and the function returns dict[str, Any] | None; the `"instructions" not in data` guard narrows but mypy can't bridge the union without an explicit cast
         return data  # type: ignore
-    except Exception:
+    except Exception:  # noqa: BLE001  # reason: falls back to `None` on failure (in _load_override)
         return None
 
 
@@ -330,8 +335,11 @@ async def list_modules() -> list[PromptModuleSummary]:
             try:
                 parsed = json.loads(raw)
                 has_override = "instructions" in parsed
-            except Exception:
-                pass
+            except (
+                ValueError,
+                TypeError,
+            ):  # narrowed: JSON/base64/enum failures; RecursionError/MemoryError now propagate
+                log.debug("prompt override JSON parse failed", exc_info=True)
 
         result.append(
             PromptModuleSummary(
@@ -504,7 +512,7 @@ async def test_module(module_id: str, body: PromptTestRequest) -> PromptTestResu
             latency_ms=round(elapsed_ms, 1),
         )
 
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: falls back to `(time.perf_counter() - t0) * 1000` on failure (in test_module)
         elapsed_ms = (time.perf_counter() - t0) * 1000
         return PromptTestResult(
             ok=False,

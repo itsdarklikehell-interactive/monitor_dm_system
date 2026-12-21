@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from monitor_data.schemas.change_log import (
     ChangeLogFilter,
     ChangeLogListResponse,
@@ -18,11 +18,17 @@ from monitor_data.schemas.change_log import (
     ChangeType,
 )
 from monitor_data.tools.mongodb_tools import mongodb_list_change_log
+from monitor_ui.auth import require_admin
+from monitor_ui.ownership import resource_route_guard
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(resource_route_guard)])
 
 
-@router.get("/change-log", response_model=ChangeLogListResponse)
+# Operator-only: change-log entries record a Neo4j node id, author and reason
+# but no owner or universe, so a per-user view cannot be filtered before
+# pagination. Until entries carry a universe_id, listing them to every signed-in
+# user exposed all users' canon history (author and reason text included).
+@router.get("/change-log", response_model=ChangeLogListResponse, dependencies=[Depends(require_admin)])
 async def list_change_log(
     subject_type: ChangeSubjectType | None = None,
     subject_id: UUID | None = None,

@@ -10,6 +10,7 @@ type can be written and queried, the new :Group/:World/:Region/:Place/
 :Structure labels are set by the data-layer on entity creation, and
 the Qdrant payload indexes exist.
 """
+
 from __future__ import annotations
 
 import uuid
@@ -19,7 +20,12 @@ import pytest
 
 # All tests in this module require the integration testcontainers to
 # be running (Neo4j + Qdrant). See packages/data-layer/tests/conftest.py.
-pytestmark = pytest.mark.integration
+# The per-test timeout is raised because the first test in the session also
+# pays for the Neo4j container start and the schema bootstrap.
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.timeout(300),
+]
 
 
 async def test_neo4j_bootstrap_creates_new_label_constraints(neo4j_client):
@@ -28,8 +34,7 @@ async def test_neo4j_bootstrap_creates_new_label_constraints(neo4j_client):
     for label in ("Group", "World", "Region", "Place", "Structure", "KnowledgeTree"):
         # SHOW CONSTRAINTS is the standard way to check existence
         result = neo4j_client.execute_read(
-            f"SHOW CONSTRAINTS YIELD name, labelsOrTypes WHERE labelsOrTypes = ['{label}'] "
-            f"RETURN count(*) AS n"
+            f"SHOW CONSTRAINTS YIELD name, labelsOrTypes WHERE labelsOrTypes = ['{label}'] RETURN count(*) AS n"
         )
         # Each label should have at least one constraint
         n = result[0]["n"] if result else 0
@@ -64,6 +69,7 @@ async def test_create_entity_adds_group_label_for_organization(neo4j_client):
     )
 
     from monitor_data.tools.neo4j_tools.entities import neo4j_create_entity
+
     response = neo4j_create_entity(entity)
 
     # The new label should be set
@@ -115,6 +121,7 @@ async def test_create_entity_adds_place_label_for_location(neo4j_client):
     )
 
     from monitor_data.tools.neo4j_tools.entities import neo4j_create_entity
+
     response = neo4j_create_entity(entity)
 
     rows = neo4j_client.execute_read(
@@ -153,35 +160,46 @@ async def test_create_relationship_with_new_rel_types(neo4j_client):
     )
 
     from monitor_data.schemas.entities import (
-        EntityCreate, EntityType, CanonLevel, Authority,
+        EntityCreate,
+        EntityType,
+        CanonLevel,
+        Authority,
     )
     from monitor_data.tools.neo4j_tools.entities import neo4j_create_entity
 
-    src = neo4j_create_entity(EntityCreate(
-        universe_id=UUID(universe_id),
-        name="Toreador",
-        entity_type=EntityType.ORGANIZATION,
-        sub_type="clan",
-        description="A test clan",
-        canon_level=CanonLevel.PROPOSED,
-        authority=Authority.SOURCE,
-        confidence=0.9,
-    ))
-    tgt = neo4j_create_entity(EntityCreate(
-        universe_id=UUID(universe_id),
-        name="Presence",
-        entity_type=EntityType.CONCEPT,
-        sub_type="discipline",
-        description="A test discipline",
-        canon_level=CanonLevel.PROPOSED,
-        authority=Authority.SOURCE,
-        confidence=0.9,
-    ))
+    src = neo4j_create_entity(
+        EntityCreate(
+            universe_id=UUID(universe_id),
+            name="Toreador",
+            entity_type=EntityType.ORGANIZATION,
+            sub_type="clan",
+            description="A test clan",
+            canon_level=CanonLevel.PROPOSED,
+            authority=Authority.SOURCE,
+            confidence=0.9,
+        )
+    )
+    tgt = neo4j_create_entity(
+        EntityCreate(
+            universe_id=UUID(universe_id),
+            name="Presence",
+            entity_type=EntityType.CONCEPT,
+            sub_type="discipline",
+            description="A test discipline",
+            canon_level=CanonLevel.PROPOSED,
+            authority=Authority.SOURCE,
+            confidence=0.9,
+        )
+    )
 
     # Test the new rel types — none should raise
     for rel_type in (
-        "MEMBER_OF_GROUP", "GRANTS_POWER", "LOCATED_IN_PLACE",
-        "PRACTICES_DISCIPLINE", "IS_BACKGROUND", "CONTAINS_PLACE",
+        "MEMBER_OF_GROUP",
+        "GRANTS_POWER",
+        "LOCATED_IN_PLACE",
+        "PRACTICES_DISCIPLINE",
+        "IS_BACKGROUND",
+        "CONTAINS_PLACE",
     ):
         neo4j_create_relationship(
             RelationshipCreate(
@@ -216,10 +234,11 @@ async def test_qdrant_collections_have_sub_type_payload_indexes(qdrant_client):
     assert "entities" in collection_names
     assert "knowledge" in collection_names
 
-    # Check that the payload indexes exist (the Qdrant client will
-    # raise if a payload field index doesn't exist when we try to
-    # create a point with that field; we use a small smoke test).
-    for cname in ("entities", "knowledge"):
-        coll = qdrant_client.get_collection(cname)
-        # Just verify the collection is reachable.
-        assert coll is not None
+    expected = {
+        "entities": {"sub_type", "group_type", "place_type"},
+        "knowledge": {"sub_type"},
+    }
+    for cname, fields in expected.items():
+        coll = await qdrant_client.get_collection(cname)
+        indexed = set(coll.payload_schema or {})
+        assert fields <= indexed, f"{cname} is missing payload indexes: {sorted(fields - indexed)}"

@@ -34,6 +34,7 @@ from monitor_data.schemas.lorebook import (
     LorebookScanResult,
     SelectiveLogic,
 )
+from monitor_data.tenancy import assert_character_scope_write
 
 log = structlog.get_logger()
 
@@ -78,6 +79,7 @@ def mongodb_create_lorebook_entry(
     created_turn_index: int | None = None,
 ) -> LorebookEntry:
     """Insert a lorebook entry. Auto-derives keywords if none provided."""
+    assert_character_scope_write(character_id, resource="lorebook_entry")
     now = datetime.now(UTC).isoformat()
     keywords = _resolve_keywords(data)
 
@@ -138,19 +140,23 @@ def mongodb_get_lorebook_entries(
     character_id: str,
     sort_by: Literal["priority", "trigger_count", "created_at", "order"] = "priority",
     ascending: bool = False,
+    include_inactive: bool = False,
 ) -> list[LorebookEntry]:
     """
-    List all active lorebook entries for a character.
+    List a character's lorebook entries, active ones only by default.
 
     Args:
         character_id: The character_id to filter by.
         sort_by: Field to sort by. Default "priority".
         ascending: If True, sort ascending instead of descending.
+        include_inactive: Also return inactive entries. A conversation can switch
+            one on for itself with a lorebook directive.
     """
     direction = 1 if ascending else -1
-    cursor = (
-        _coll().find({"character_id": character_id, "is_active": True}).sort(sort_by, direction).sort("created_at", 1)
-    )
+    query: dict[str, Any] = {"character_id": character_id}
+    if not include_inactive:
+        query["is_active"] = True
+    cursor = _coll().find(query).sort(sort_by, direction).sort("created_at", 1)
     return [LorebookEntry(**d) for d in cursor]
 
 
@@ -186,6 +192,12 @@ def mongodb_update_lorebook_entry(
     updates: LorebookEntryUpdate,
 ) -> LorebookEntry | None:
     """Update fields on a lorebook entry. Returns updated doc or None."""
+    existing = _coll().find_one({"id": entry_id})
+    if existing is not None:
+        assert_character_scope_write(
+            existing.get("character_id") if isinstance(existing, dict) else None,
+            resource="lorebook_entry",
+        )
     delta = {
         k: v
         for k, v in {
@@ -234,6 +246,12 @@ def mongodb_update_lorebook_entry(
 
 def mongodb_delete_lorebook_entry(entry_id: str) -> bool:
     """Delete a lorebook entry. Returns True if deleted."""
+    existing = _coll().find_one({"id": entry_id})
+    if existing is not None:
+        assert_character_scope_write(
+            existing.get("character_id") if isinstance(existing, dict) else None,
+            resource="lorebook_entry",
+        )
     result = _coll().delete_one({"id": entry_id})
     deleted: bool = result.deleted_count > 0
     if deleted:
@@ -269,9 +287,7 @@ def _entry_matches(
         return True
     entry_case = entry.case_sensitive if entry.case_sensitive is not None else case_sensitive
     entry_whole = entry.match_whole_words if entry.match_whole_words is not None else whole_words
-    return any(
-        _keyword_matcher(kw, text, entry_case, entry_whole) for kw in entry.keywords
-    )
+    return any(_keyword_matcher(kw, text, entry_case, entry_whole) for kw in entry.keywords)
 
 
 def _secondary_matches(
@@ -286,10 +302,7 @@ def _secondary_matches(
 
     entry_case = entry.case_sensitive if entry.case_sensitive is not None else case_sensitive
     entry_whole = entry.match_whole_words if entry.match_whole_words is not None else whole_words
-    matches = [
-        _keyword_matcher(kw, text, entry_case, entry_whole)
-        for kw in entry.secondary_keywords
-    ]
+    matches = [_keyword_matcher(kw, text, entry_case, entry_whole) for kw in entry.secondary_keywords]
     logic = int(entry.selective_logic or SelectiveLogic.AND_ANY)
 
     if logic == SelectiveLogic.AND_ANY:
@@ -407,6 +420,7 @@ def mongodb_scan_lorebook(
     turn_index: int | None = None,
     increment_triggers: bool = True,
     rng: random.Random | None = None,
+    active_overrides: dict[str, bool] | None = None,
 ) -> LorebookScanResult:
     """
     SillyTavern-aware lorebook scan.
@@ -424,6 +438,8 @@ def mongodb_scan_lorebook(
         turn_index: Current turn number for sticky/cooldown/delay math.
         increment_triggers: Whether to bump trigger_count/last_triggered on matches.
         rng: Optional random.Random for deterministic probability tests.
+        active_overrides: Entry id → active, for this conversation only. Set by
+            lorebook directives; takes precedence over the entry's own is_active.
 
     Returns:
         A LorebookScanResult with position-grouped contents and triggered IDs.
@@ -433,8 +449,9 @@ def mongodb_scan_lorebook(
 
     all_entries: list[LorebookEntry] = []
     seen_ids: set[str] = set()
+    overrides = active_overrides or {}
     for cid in character_ids:
-        for entry in mongodb_get_lorebook_entries(cid):
+        for entry in mongodb_get_lorebook_entries(cid, include_inactive=True):
             if entry.id not in seen_ids:
                 all_entries.append(entry)
                 seen_ids.add(entry.id)
@@ -455,7 +472,7 @@ def mongodb_scan_lorebook(
         for entry in all_entries:
             if entry.id in triggered:
                 continue
-            if not entry.is_active:
+            if not overrides.get(entry.id, entry.is_active):
                 continue
             if scene_context and entry.scene_filter and entry.scene_filter != scene_context:
                 continue
@@ -472,9 +489,7 @@ def mongodb_scan_lorebook(
                 matched = _entry_matches(entry, current_scan_text, config.case_sensitive, config.match_whole_words)
 
             if matched and entry.selective:
-                matched = _secondary_matches(
-                    entry, current_scan_text, config.case_sensitive, config.match_whole_words
-                )
+                matched = _secondary_matches(entry, current_scan_text, config.case_sensitive, config.match_whole_words)
 
             if matched and entry.use_probability and entry.probability < 100:
                 matched = rng.random() * 100 < entry.probability
@@ -574,6 +589,7 @@ def mongodb_bulk_create_lorebook_entries(
     """Insert multiple lorebook entries at once. Returns created entries."""
     if not entries:
         return []
+    assert_character_scope_write(character_id, resource="lorebook_entry")
 
     now = datetime.now(UTC).isoformat()
     docs = []
@@ -673,6 +689,7 @@ def mongodb_get_scan_config(character_id: str) -> LorebookScanConfig:
 
 def mongodb_save_scan_config(character_id: str, config: LorebookScanConfig) -> LorebookScanConfig:
     """Persist scan config for a character."""
+    assert_character_scope_write(character_id, resource="lorebook_scan_config")
     payload = config.model_dump()
     payload["character_id"] = character_id
     _config_coll().replace_one(

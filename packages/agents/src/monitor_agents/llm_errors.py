@@ -1,7 +1,7 @@
 """Normalized LLM error taxonomy and retryability helpers.
 
 LAYER: 2 (agents)
-IMPORTS FROM: external libraries only
+IMPORTS FROM: external libraries, monitor_data.usage (owner quota)
 CALLED BY: BaseAgent, llm_execution, analyzer
 
 This module keeps retry policy classification in one place so MONITOR does not
@@ -14,6 +14,8 @@ import asyncio
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+
+from monitor_data.usage import QuotaExceededError
 
 
 class LLMErrorClass(StrEnum):
@@ -28,7 +30,23 @@ class LLMErrorClass(StrEnum):
     MISCONFIGURATION = "misconfiguration"
     VALIDATION = "validation"
     CANCELLED = "cancelled"
+    CONTENT_REFUSED = "content_refused"
     UNKNOWN = "unknown"
+
+
+# Refusal wording, in one place. Live: on 2026-11-10 MiMo v2.6 Flash refused 3 of 59
+# extraction batches with the first phrase, surfaced as a JSON parse failure whose LM
+# response was the refusal text itself. Not retryable as-is: the same request is
+# refused again. Callers split the batch instead (monitor_agents.book_batching).
+REFUSAL_PHRASES: tuple[str, ...] = (
+    "the request was rejected because it was considered high risk",
+    "rejected as a result of our safety system",
+    "content management policy",
+    "content policy",
+    "prohibited_content",
+    "harmful content",
+    "responsible ai policy",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,15 +77,42 @@ def _retry_after_seconds(message: str) -> float | None:
         return None
 
 
+def _content_refused(exc: BaseException, message: str, lowered: str) -> LLMErrorInfo | None:
+    """CONTENT_REFUSED when the provider's refusal wording is present.
+
+    A refusal arrives either as an error carrying the wording, or as a 200 response
+    whose body is the refusal where structured output was required, in which case
+    the adapter raises a parse error and the raw reply rides along on `lm_response`.
+    An empty or prose reply without that wording is an ordinary parse failure: it
+    is often transient, and gameplay callers recover from it.
+    """
+    if any(phrase in lowered for phrase in REFUSAL_PHRASES):
+        return LLMErrorInfo(LLMErrorClass.CONTENT_REFUSED, retryable=False, message=message)
+    lm_response = getattr(exc, "lm_response", None)
+    if isinstance(lm_response, str):
+        if any(phrase in lm_response.lower() for phrase in REFUSAL_PHRASES):
+            return LLMErrorInfo(LLMErrorClass.CONTENT_REFUSED, retryable=False, message=message)
+    return None
+
+
 def classify_llm_error(exc: BaseException) -> LLMErrorInfo:
     """Classify an LLM/provider error into retryable and non-retryable groups."""
     if isinstance(exc, asyncio.CancelledError):
         return LLMErrorInfo(LLMErrorClass.CANCELLED, retryable=False, message=_message(exc))
     if isinstance(exc, TimeoutError | asyncio.TimeoutError):
         return LLMErrorInfo(LLMErrorClass.TIMEOUT, retryable=True, message=_message(exc))
+    if isinstance(exc, QuotaExceededError):
+        # The acting owner's in-process daily quota (not a provider quota):
+        # retrying cannot help before the cap resets.
+        return LLMErrorInfo(LLMErrorClass.QUOTA, retryable=False, message=_message(exc))
 
     message = _message(exc)
     lowered = message.lower()
+
+    refused = _content_refused(exc, message, lowered)
+    if refused is not None:
+        return refused
+
     type_name = exc.__class__.__name__.lower()
 
     if any(
@@ -88,7 +133,22 @@ def classify_llm_error(exc: BaseException) -> LLMErrorInfo:
             retry_after_s=_retry_after_seconds(message),
         )
 
-    if any(token in lowered for token in ("quota", "insufficient_quota", "budget exhausted", "billing")):
+    if any(
+        token in lowered
+        for token in (
+            "402",
+            "payment required",
+            "quota",
+            "insufficient_quota",
+            "insufficient balance",
+            "insufficient_balance",
+            "insufficient credit",
+            "credit balance",
+            "out of credits",
+            "budget exhausted",
+            "billing",
+        )
+    ):
         return LLMErrorInfo(LLMErrorClass.QUOTA, retryable=False, message=message)
 
     if any(
@@ -176,10 +236,20 @@ class LLMProviderUnavailable(RuntimeError):
     @property
     def user_message(self) -> str:
         """Human-readable, player-facing explanation of the failure."""
-        if self.info.error_class in (LLMErrorClass.RATE_LIMIT, LLMErrorClass.QUOTA):
+        if self.info.error_class == LLMErrorClass.QUOTA:
+            return (
+                "The GM's AI provider has hit its billing or usage limit "
+                "(account balance or quota exhausted). Check the provider credits or configuration."
+            )
+        if self.info.error_class == LLMErrorClass.RATE_LIMIT:
             return "The GM's AI provider has hit its usage limit. Please wait a moment and try again."
         if self.info.error_class == LLMErrorClass.AUTH:
             return "The GM's AI provider rejected the request (authentication issue)."
+        if self.info.error_class == LLMErrorClass.CONTENT_REFUSED:
+            return (
+                "The GM's AI provider refused to process this content (safety filter). "
+                "Retrying the same request will not help."
+            )
         if self.info.error_class == LLMErrorClass.MISCONFIGURATION:
             return "The GM's AI provider is misconfigured. Contact an administrator."
         return "The GM's AI provider is temporarily unavailable. Please try again shortly."

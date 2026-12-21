@@ -52,11 +52,29 @@ from monitor_data.schemas.llm_config import (
     EffectiveLLMConfig,
     LLMProviderType,
     ModelRole,
+    provider_api_key_from_env,
+)
+from monitor_data.usage import (
+    enforce_owner_quota_async,
+    record_completion_usage,
 )
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 
 log = logging.getLogger(__name__)
+
+CHAT_ROLES = frozenset({ModelRole.LIGHT.value, ModelRole.STANDARD.value, ModelRole.HEAVY.value})
+
+
+async def _record_call_usage(response: Any, messages: list[dict[str, Any]], output_text: str) -> None:
+    """Record one model call against the acting owner's daily usage.
+
+    Real provider usage when the response carries it, offline estimates
+    otherwise. Never raises — an accounting failure is logged and recorded
+    by ``monitor_data.usage.record_usage``.
+    """
+    await record_completion_usage(messages=messages, response=response, output_text=output_text)
+
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -93,8 +111,9 @@ class LLMClient:
     ) -> T:
         """Call the underlying LLM and return a validated Pydantic instance."""
         params = {**self.params, **override_params}
+        await enforce_owner_quota_async()
         if self.provider in (LLMProviderType.ANTHROPIC, LLMProviderType.MINIMAX):
-            return cast(
+            result = cast(
                 T,
                 await self._instructor_client.messages.create(
                     model=self.model,
@@ -103,15 +122,20 @@ class LLMClient:
                     **params,
                 ),
             )
-        return cast(
-            T,
-            await self._instructor_client.chat.completions.create(
-                model=self.model,
-                response_model=response_model,
-                messages=messages,
-                **params,
-            ),
+        else:
+            result = cast(
+                T,
+                await self._instructor_client.chat.completions.create(
+                    model=self.model,
+                    response_model=response_model,
+                    messages=messages,
+                    **params,
+                ),
+            )
+        await _record_call_usage(
+            None, messages, result.model_dump_json() if hasattr(result, "model_dump_json") else str(result)
         )
+        return result
 
     async def complete_text(
         self,
@@ -120,6 +144,7 @@ class LLMClient:
     ) -> str:
         """Run a plain text completion using the configured provider."""
         params = {**self.params, **override_params}
+        await enforce_owner_quota_async()
         if self.provider in (LLMProviderType.ANTHROPIC, LLMProviderType.MINIMAX):
             response = await self._raw_client.messages.create(
                 model=self.model,
@@ -128,18 +153,21 @@ class LLMClient:
             )
             content = getattr(response, "content", []) or []
             text_parts = [getattr(part, "text", "") for part in content if getattr(part, "text", "")]
-            return "\n".join(text_parts).strip()
-
-        response = await self._raw_client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            **params,
-        )
-        message = response.choices[0].message if response.choices else None
-        content = getattr(message, "content", "") if message else ""
-        if isinstance(content, list):
-            return "\n".join(str(part) for part in content).strip()
-        return str(content or "").strip()
+            text = "\n".join(text_parts).strip()
+        else:
+            response = await self._raw_client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                **params,
+            )
+            message = response.choices[0].message if response.choices else None
+            content = getattr(message, "content", "") if message else ""
+            if isinstance(content, list):
+                text = "\n".join(str(part) for part in content).strip()
+            else:
+                text = str(content or "").strip()
+        await _record_call_usage(response, messages, text)
+        return text
 
     async def stream_text(
         self,
@@ -158,9 +186,11 @@ class LLMClient:
         events) are ignored — this is a plain-text stream surface.
         """
         params = {**self.params, **override_params}
+        await enforce_owner_quota_async()
         if self.provider in (LLMProviderType.ANTHROPIC, LLMProviderType.MINIMAX):
 
             async def _anthropic_stream() -> AsyncIterator[str]:
+                collected: list[str] = []
                 async with self._raw_client.messages.stream(
                     model=self.model,
                     messages=messages,
@@ -169,11 +199,14 @@ class LLMClient:
                     async for event in event_stream:
                         text = getattr(event, "text", None)
                         if text:
+                            collected.append(text)
                             yield text
+                await _record_call_usage(None, messages, "".join(collected))
 
             return _anthropic_stream()
 
         async def _openai_stream() -> AsyncIterator[str]:
+            collected: list[str] = []
             response = await self._raw_client.chat.completions.create(
                 model=self.model,
                 messages=messages,
@@ -186,7 +219,9 @@ class LLMClient:
                 delta = chunk.choices[0].delta
                 piece = getattr(delta, "content", None)
                 if piece:
+                    collected.append(piece)
                     yield piece
+            await _record_call_usage(None, messages, "".join(collected))
 
         return _openai_stream()
 
@@ -251,6 +286,8 @@ class LLMRegistry:
           1. connected + usable provider matching the requested role
           2. usable default provider
           3. any other connected usable provider
+
+        Logs a warning when the role's default provider is not the one chosen.
         """
         coerced = ModelRole.coerce(role)
         if coerced is None:
@@ -259,39 +296,75 @@ class LLMRegistry:
         cache_key = f"__role__{role.value}"
         if cache_key not in self._cache:
             rows = await self._postgres.providers_list()
-            ranked: list[tuple[int, dict[str, Any]]] = []
-
-            for row in rows:
-                row_role = row.get("role", ModelRole.STANDARD.value)
-                status = (row.get("status") or "").lower()
-                row["effective_params"] = row.get("model_params") or {}
-                config = self._row_to_config(row)
-                if not self._is_provider_usable(config, status):
-                    continue
-
-                if row_role == role.value and row.get("is_default") and status == "connected":
-                    priority = 0  # role + default + connected — best possible match
-                elif row_role == role.value and status == "connected":
-                    priority = 1  # role + connected, not explicitly default
-                elif row_role == role.value:
-                    priority = 2  # role matches but not connected
-                elif row.get("is_default") and status == "connected":
-                    priority = 3  # fallback: default provider, not this role
-                elif row.get("is_default"):
-                    priority = 4
-                elif status == "connected":
-                    priority = 5
-                else:
-                    priority = 6
-                ranked.append((priority, row))
-
+            ranked = self._rank_for_role(rows, role)
             if not ranked:
                 raise ValueError(f"No usable LLM provider configured for role '{role.value}'")
-
-            ranked.sort(key=lambda item: item[0])
-            config = self._row_to_config(ranked[0][1])
+            chosen = ranked[0]
+            configured = self._configured_default(rows, role)
+            if configured is not None and configured["id"] != chosen["id"]:
+                log.warning(
+                    "Default %s model %s (%s) is not in use, its status is %r: %s (%s) answers instead",
+                    role.value,
+                    configured["name"],
+                    configured["model"],
+                    configured.get("status") or "unconfigured",
+                    chosen["name"],
+                    chosen["model"],
+                )
+            config = self._row_to_config(chosen)
             self._cache[cache_key] = self._build_client(config)
         return self._cache[cache_key]
+
+    @classmethod
+    def _rank_for_role(cls, rows: list[dict[str, Any]], role: ModelRole) -> list[dict[str, Any]]:
+        """Usable providers for *role*, best first."""
+        ranked: list[tuple[int, dict[str, Any]]] = []
+        for row in rows:
+            row_role = row.get("role", ModelRole.STANDARD.value)
+            # An embedding, image or transcription model cannot answer a chat call.
+            if row_role != role.value and row_role not in CHAT_ROLES:
+                continue
+            status = (row.get("status") or "").lower()
+            row["effective_params"] = row.get("model_params") or {}
+            if not cls._is_provider_usable(cls._row_to_config(row), status):
+                continue
+
+            if row_role == role.value and row.get("is_default") and status == "connected":
+                priority = 0  # role + default + connected — best possible match
+            elif row_role == role.value and status == "connected":
+                priority = 1  # role + connected, not explicitly default
+            elif row_role == role.value:
+                priority = 2  # role matches but not connected
+            elif row.get("is_default") and status == "connected":
+                priority = 3  # fallback: default provider, not this role
+            elif row.get("is_default"):
+                priority = 4
+            elif status == "connected":
+                priority = 5
+            else:
+                priority = 6
+            ranked.append((priority, row))
+        ranked.sort(key=lambda item: item[0])
+        return [row for _, row in ranked]
+
+    @staticmethod
+    def _configured_default(rows: list[dict[str, Any]], role: ModelRole) -> dict[str, Any] | None:
+        """The provider marked as default of *role*, usable or not."""
+        return next((r for r in rows if r.get("is_default") and r.get("role", "standard") == role.value), None)
+
+    @classmethod
+    def stand_ins(cls, rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """Default chat providers that are not in use: ``{provider id: row answering instead}``.
+
+        Same ranking as ``for_role``, so it names the model that really answers.
+        """
+        result: dict[str, dict[str, Any]] = {}
+        for role in (ModelRole.LIGHT, ModelRole.STANDARD, ModelRole.HEAVY):
+            configured = cls._configured_default(rows, role)
+            ranked = cls._rank_for_role(rows, role) if configured else []
+            if configured and ranked and ranked[0]["id"] != configured["id"]:
+                result[configured["id"]] = ranked[0]
+        return result
 
     async def for_node_or_role(self, node_name: str, role: ModelRole) -> LLMClient:
         """Use an explicit node assignment when present, otherwise fall back to the requested role."""
@@ -343,7 +416,10 @@ class LLMRegistry:
         if isinstance(params, str):
             try:
                 params = json.loads(params)
-            except Exception:
+            except (
+                ValueError,
+                TypeError,
+            ):  # narrowed: JSON/base64/enum failures; RecursionError/MemoryError now propagate
                 params = {}
         if not isinstance(params, dict):
             params = {}
@@ -401,34 +477,13 @@ class LLMRegistry:
         if config.api_key:
             return config.api_key
 
-        env_lookups: dict[LLMProviderType, list[str]] = {
-            LLMProviderType.GITHUB_MODELS: [
-                "GITHUB_MODELS_TOKEN",
-                "GITHUB_TOKEN",
-                "GH_TOKEN",
-            ],
-            LLMProviderType.GOOGLE_AI_STUDIO: ["GOOGLE_API_KEY"],
-            LLMProviderType.OPENAI: ["OPENAI_API_KEY"],
-            LLMProviderType.GROQ: ["GROQ_API_KEY"],
-            LLMProviderType.OPENROUTER: ["OPENROUTER_API_KEY"],
-            LLMProviderType.Z_AI: ["Z_AI_API_KEY"],
-            LLMProviderType.MINIMAX: ["MINIMAX_API_KEY"],
-            LLMProviderType.ANTHROPIC: ["ANTHROPIC_API_KEY"],
-            LLMProviderType.AZURE_OPENAI: ["AZURE_OPENAI_API_KEY"],
-        }
-
         # MiniMax also checks for a custom base URL
         if config.provider == LLMProviderType.MINIMAX:
             base_url_override = os.getenv("MINIMAX_BASE_URL", "").strip()
             if base_url_override:
                 config.base_url = base_url_override
 
-        for env_var in env_lookups.get(config.provider, []):
-            value = os.getenv(env_var, "").strip()
-            if value:
-                return value
-
-        return ""
+        return provider_api_key_from_env(config.provider)
 
     def _build_client(self, config: EffectiveLLMConfig) -> LLMClient:
         """Instantiate and instructor-wrap the correct SDK client."""

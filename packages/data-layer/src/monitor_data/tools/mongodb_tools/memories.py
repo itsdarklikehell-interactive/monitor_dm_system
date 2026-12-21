@@ -1,5 +1,7 @@
 """Auto-extracted MongoDB tools sub-module."""
 
+import structlog
+
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -13,11 +15,12 @@ from monitor_data.schemas.memories import (
     MemoryResponse,
     MemoryUpdate,
 )
+from monitor_data.tenancy import assert_memory_write, assert_universe_write
+
+log = structlog.get_logger()
 
 
-def mongodb_increment_memory_access(
-    memory_ids: list[UUID], *, increment_by: int = 1
-) -> int:
+def mongodb_increment_memory_access(memory_ids: list[UUID], *, increment_by: int = 1) -> int:
     """Batch increment `access_count` for the given memories (single update_many).
 
     Returns the count actually modified. No-op (returns 0) on empty input.
@@ -62,6 +65,7 @@ def mongodb_forget_stale_memories(
     result = coll.delete_many(filt)
     return int(getattr(result, "deleted_count", 0))
 
+
 # =============================================================================
 # CHARACTER MEMORY OPERATIONS
 # =============================================================================
@@ -83,6 +87,7 @@ def mongodb_create_memory(params: MemoryCreate) -> MemoryResponse:
     Raises:
         ValueError: If entity_id doesn't exist in Neo4j
     """
+    assert_universe_write(params.universe_id, resource="memory")
     mongo_client = get_mongodb_client()
     neo4j_client = get_neo4j_client()
 
@@ -136,6 +141,9 @@ def mongodb_create_memory(params: MemoryCreate) -> MemoryResponse:
         "emotional_valence": params.emotional_valence,
         "importance": params.importance,
         "certainty": params.certainty,
+        # Who was present when the memory formed (Task 8) — stored alongside
+        # the metadata carrier so the who-knows-what filter can read it back.
+        "witnesses": [str(w) for w in params.witnesses],
         "metadata": params.metadata,
         "created_at": now,
         "last_accessed": now,
@@ -169,13 +177,15 @@ def mongodb_create_memory(params: MemoryCreate) -> MemoryResponse:
         def _embed() -> None:
             try:
                 qdrant_embed_memory(embed_req)
-            except Exception:
-                pass  # Don't let embedding failures affect the memory write
+            except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _embed)
+                log.debug(
+                    "memory embedding failed", exc_info=True
+                )  # Don't let embedding failures affect the memory write
 
         thread = threading.Thread(target=_embed)
         thread.start()
-    except Exception:
-        pass  # Complete silence on embedding failures
+    except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _embed)
+        log.warning("memory embedding pipeline failed", exc_info=True)  # Complete silence on embedding failures
 
     return MemoryResponse(
         memory_id=memory_id,
@@ -187,6 +197,7 @@ def mongodb_create_memory(params: MemoryCreate) -> MemoryResponse:
         emotional_valence=params.emotional_valence,
         importance=params.importance,
         certainty=params.certainty,
+        witnesses=list(params.witnesses),
         metadata=params.metadata,
         created_at=now,
         last_accessed=now,
@@ -234,6 +245,7 @@ def mongodb_get_memory(memory_id: UUID) -> MemoryResponse:
         emotional_valence=result["emotional_valence"],
         importance=result["importance"],
         certainty=result["certainty"],
+        witnesses=[UUID(str(w)) for w in (result.get("witnesses") or [])],
         metadata=result["metadata"],
         created_at=result["created_at"],
         last_accessed=result["last_accessed"],
@@ -295,6 +307,7 @@ def mongodb_list_memories(params: MemoryFilter) -> MemoryListResponse:
             emotional_valence=mem_doc["emotional_valence"],
             importance=mem_doc["importance"],
             certainty=mem_doc["certainty"],
+            witnesses=[UUID(str(w)) for w in (mem_doc.get("witnesses") or [])],
             metadata=mem_doc["metadata"],
             created_at=mem_doc["created_at"],
             last_accessed=mem_doc["last_accessed"],
@@ -323,11 +336,14 @@ def mongodb_update_memory(memory_id: UUID, params: MemoryUpdate) -> MemoryRespon
     Raises:
         ValueError: If memory not found
     """
+    assert_memory_write(memory_id, resource="memory")
     mongo_client = get_mongodb_client()
     memories_collection = mongo_client.get_collection("character_memories")
 
     # Build update dict
     update_dict: dict[str, Any] = {}
+    if params.text is not None:
+        update_dict["text"] = params.text
     if params.importance is not None:
         update_dict["importance"] = params.importance
     if params.certainty is not None:
@@ -364,6 +380,7 @@ def mongodb_delete_memory(memory_id: UUID) -> bool:
     Returns:
         True if deleted, False if not found
     """
+    assert_memory_write(memory_id, resource="memory")
     mongo_client = get_mongodb_client()
     memories_collection = mongo_client.get_collection("character_memories")
 

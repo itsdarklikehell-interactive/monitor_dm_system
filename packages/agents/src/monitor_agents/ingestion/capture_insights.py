@@ -12,8 +12,9 @@ This agent:
 2. Runs the CaptureEntryModule (DSPy, ModelRole.LIGHT) on a single entry
 3. Returns participants, locations, and candidate facts for inline display
 
-Candidate facts are visible, not proposed — promotion happens via the
-scene-end canon review (CF-8), never auto-created per entry.
+Candidate facts are returned for inline display and promoted by the caller
+into pending, story-scoped CF-8 review proposals when capture context is
+available. The agent itself remains read-only.
 """
 
 from __future__ import annotations
@@ -43,6 +44,20 @@ class CaptureInsight(BaseModel):
     locations: list[str] = Field(default_factory=list, description="Places grounded in the entry text")
     candidate_facts: list[str] = Field(default_factory=list, description="World-state claims implied by the entry")
     advances_thread: str = Field(default="", description="Open thread this entry advances, or empty string")
+
+
+def _proposal_result(result: Any, proposal_id: str) -> dict[str, Any]:
+    """Normalize an MCP proposal tool result into a dict.
+
+    ``BaseAgent.call_tool`` returns tool failures as the raw string
+    ``"Error executing tool: ..."`` — surface those as ValueError so the
+    router can map them to 404/409 responses.
+    """
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, str) and result.startswith("Error executing tool:"):
+        raise ValueError(result.removeprefix("Error executing tool:").strip())
+    raise ValueError(f"Proposal {proposal_id} could not be updated")
 
 
 # =============================================================================
@@ -124,13 +139,47 @@ class CaptureInsightAgent(BaseAgent):
                 candidate_facts=list(prediction.candidate_facts or []),
                 advances_thread=str(prediction.advances_thread or ""),
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _predict)
             log.warning(
                 "capture_insights_llm_failed",
                 universe_id=str(universe_id),
                 error=str(exc),
             )
             return CaptureInsight()
+
+    # ------------------------------------------------------------------
+    # Proposal correction (G03 — CF-1 amendment)
+    # ------------------------------------------------------------------
+
+    async def retract_proposal(
+        self,
+        proposal_id: str,
+        reason: str = "struck at the table",
+        entry_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Retract a pending candidate proposal (pending → rejected).
+
+        The reason lands in the proposal's decision metadata so CF-8 shows
+        why it disappeared. ``entry_id`` ties the retract to the struck
+        session entry that caused it.
+        """
+        args: dict[str, Any] = {"proposal_id": proposal_id, "reason": reason}
+        if entry_id is not None:
+            args["entry_id"] = entry_id
+        result = await self.call_tool("mongodb_retract_proposed_change", args)
+        return _proposal_result(result, proposal_id)
+
+    async def restore_proposal(
+        self,
+        proposal_id: str,
+        reason: str = "struck at the table",
+    ) -> dict[str, Any]:
+        """Undo a GM retract: flip the matching rejected proposal back to pending."""
+        result = await self.call_tool(
+            "mongodb_restore_retracted_proposal",
+            {"proposal_id": proposal_id, "reason": reason},
+        )
+        return _proposal_result(result, proposal_id)
 
     # ------------------------------------------------------------------
     # BaseAgent compliance

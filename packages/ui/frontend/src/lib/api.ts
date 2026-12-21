@@ -1,102 +1,4 @@
-import type {
-  ActiveMode,
-  AlertConfig,
-  BatchVerdictResponse,
-  CanonQueue,
-  ChangeLogListResponse,
-  DatabaseStatus,
-  IngestJob,
-  IngestJobReview,
-  JobsHealthResponse,
-  KnowledgePack,
-  LLMConnection,
-  LLMTaskAttempt,
-  Message,
-  ModeConfig,
-  Multiverse,
-  NPC,
-  NodeAssignment,
-  EntityDetail,
-  EntityRelationship,
-  NPCDetail,
-  NPCProfile,
-  NPCProfileUpsert,
-  OntologyAxiom,
-  OntologyEvent,
-  OntologyFact,
-  PaginatedNPCs,
-  PerformanceAlert,
-  PerformanceOverview,
-  PerformanceReport,
-  ProposalItem,
-  PromptModuleDetail,
-  PromptModuleSummary,
-  PromptTestResult,
-  RPGSystem,
-  SceneReview,
-  Session,
-  SlowQuery,
-  Source,
-  Character,
-  StandaloneCharacter,
-  CharacterExpandResult,
-  CharacterCardDraft,
-  CharacterVersion,
-  ConversationStart,
-  CharacterReply,
-  CharacterConversation,
-  ChatSessionState,
-  PlaytestBenchmark,
-  TestResult,
-  Universe,
-  VerdictItem,
-  VerdictByFilterRequest,
-  VerdictByFilterResponse,
-  WorldGraph,
-  WorldGraphFilter,
-  SemanticSearchResponse,
-  ToneProfile,
-  ToneLibrary,
-  TagCategory,
-  PromptCollection,
-  PromptCollectionListResponse,
-  PromptCollectionVersion,
-  PromptCollectionVersionListResponse,
-  TagDefinition,
-  BinaryAsset,
-  StoryResponse,
-  StorySummary,
-  StoryThread,
-  SceneSummary,
-  SceneTurn,
-  PlotHook,
-  Contradiction,
-  CaptureInsight,
-  SessionPrep,
-  WrapUpDigest,
-  Handout,
-  EntityTemplate,
-  EntityTemplateListResponse,
-  InstantiateTemplateResponse,
-  RandomTable,
-  RandomTableListResponse,
-  RollResult,
-  WorldSnapshot,
-  SnapshotComparison,
-  WorldCoverage,
-  LorebookScanConfig,
-  GeneratedAsset,
-  GeneratedAssetListFilter,
-  AssetApprovalRequest,
-  AssetRejectRequest,
-  PortraitResponse,
-  SceneResponse,
-  TriggerSource,
-  VisualIdentity,
-  VisualIdentityStatus,
-  VisualIdentityUpdate,
-  ImageGenerationSettings,
-} from "./types";
+import type { ActiveMode, AlertConfig, BatchVerdictResponse, CanonQueue, ChangeLogListResponse, CharacterTemplate, CharacterTemplateCreate, CharacterTemplateListResponse, DatabaseStatus, HeldClaim, IngestJob, IngestJobReview, JobsHealthResponse, KnowledgePack, LLMConnection, LLMTaskAttempt, Message, ModeConfig, Multiverse, NodeAssignment, EntityDetail, EntityRelationship, NPCDetail, NPCProfile, NPCProfileUpsert, OntologyAxiom, OntologyEvent, OntologyFact, PaginatedNPCs, PerformanceAlert, PerformanceOverview, PerformanceReport, ProposalItem, PromptModuleDetail, PromptModuleSummary, PromptTestResult, RPGSystem, RewindResult, SceneReview, Session, SessionLogEntryPatchResponse, SessionLogEntryRestoreResponse, SessionLogEntryStrikeResponse, SlowQuery, Source, Character, StandaloneCharacter, CharacterExpandResult, CharacterCardDraft, CharacterVersion, ConversationStart, CharacterReply, CharacterConversation, ChatSessionState, PlaytestBenchmark, TestResult, Universe, VerdictItem, VerdictByFilterRequest, VerdictByFilterResponse, WorldGraph, WorldGraphFilter, SemanticSearchResponse, ToneProfile, ToneLibrary, TagCategory, PromptCollection, PromptCollectionListResponse, PromptCollectionVersion, PromptCollectionVersionListResponse, TagDefinition, BinaryAsset, StoryResponse, StorySummary, StoryThread, SceneSummary, SceneTurn, ArcRecap, ArcRecapDetail, PlotHook, Contradiction, CaptureInsight, SessionPrep, WrapUpDigest, Handout, PlayerShareView, ShareArtifactType, ShareLink, SharePublishResult, SharedArtifact, EntityTemplate, EntityTemplateListResponse, InstantiateTemplateResponse, RandomTable, RandomTableListResponse, RollResult, WorldSnapshot, SnapshotComparison, WorldCoverage, LorebookScanConfig, GeneratedAsset, GeneratedAssetListFilter, AssetApprovalRequest, AssetRejectRequest, PortraitResponse, SceneResponse, TriggerSource, VisualIdentity, VisualIdentityStatus, VisualIdentityUpdate, ImageGenerationSettings, ListingKind, MarketplaceImportResult, MarketplaceListingDetail, MarketplaceListingPage, MarketplacePublishRequest } from "./types";
 
 const RAW_API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "";
 const BASE = RAW_API_BASE.replace(/\/$/, "");
@@ -129,7 +31,6 @@ export function websocketBase(): string {
   // to the backend. Surface a single console warning so deployers see it.
   if (typeof window !== "undefined" && !warnedAboutWsFallback) {
     warnedAboutWsFallback = true;
-    // eslint-disable-next-line no-console
     console.warn(
       "[MONITOR] NEXT_PUBLIC_WS_URL is unset and the page is not on localhost. " +
         "Assuming a reverse proxy upgrades /api/chat/ws/* to the backend. " +
@@ -154,6 +55,8 @@ export class ApiError extends Error {
 
 /** Default request timeout in milliseconds (30 seconds). */
 const DEFAULT_TIMEOUT_MS = 30_000;
+/** A played world is spread over five stores. */
+const DELETE_WORLD_TIMEOUT_MS = 300_000;
 
 export async function req<T>(
   path: string,
@@ -168,7 +71,11 @@ export async function req<T>(
     const qs = params.toString();
     if (qs) url += `?${qs}`;
   }
-  const { query: _q, timeout = DEFAULT_TIMEOUT_MS, ...fetchOpts } = opts ?? {};
+  const allOpts = opts ?? {};
+  const timeout = allOpts.timeout ?? DEFAULT_TIMEOUT_MS;
+  const fetchOpts = { ...allOpts };
+  delete fetchOpts.query;
+  delete fetchOpts.timeout;
 
   // AbortController for timeout + caller-provided signal
   const controller = new AbortController();
@@ -182,8 +89,13 @@ export async function req<T>(
 
   try {
     const res = await fetch(url, {
-      headers: { "Content-Type": "application/json", ...fetchOpts.headers },
       ...fetchOpts,
+      // A FormData body sets its own multipart boundary; forcing JSON would break it.
+      headers: {
+        ...(fetchOpts.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+        ...csrfHeaderFor(fetchOpts.method),
+        ...fetchOpts.headers,
+      },
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -250,7 +162,15 @@ export const chatApi = {
     }),
   patchSession: (
     sessionId: string,
-    data: { title?: string; tone?: string; scene_id?: string; story_id?: string; roll_model?: string },
+    data: {
+      title?: string;
+      tone?: string;
+      scene_id?: string;
+      story_id?: string;
+      roll_model?: string;
+      speaker_character_id?: string | null;
+      archived?: boolean;
+    },
   ) =>
     req<Session>(`/chat/${sessionId}`, {
       method: "PATCH",
@@ -279,6 +199,11 @@ export const chatApi = {
       `/chat/${sessionId}/recap`,
       { timeout: 120_000 },
     ),
+  // UX-6 turn controls: excise the last exchange (final player message +
+  // everything after it). Undo removes it; edit/regenerate rewind first and
+  // re-send last_player_text, so the player message is never duplicated.
+  rewind: (sessionId: string) =>
+    req<RewindResult>(`/chat/${sessionId}/rewind`, { method: "POST" }),
 };
 
 export function createChatWebSocket(sessionId: string): WebSocket {
@@ -314,6 +239,7 @@ export const ingestApi = {
       new_setting_system?: string;
       multiverse_id?: string;
       title?: string;
+      story_id?: string;
     },
   ): Promise<Source> => {
     const form = new FormData();
@@ -327,8 +253,10 @@ export const ingestApi = {
     if (options.new_setting_system) form.append("new_setting_system",  options.new_setting_system);
     if (options.multiverse_id)      form.append("multiverse_id",       options.multiverse_id);
     if (options.title)              form.append("title",               options.title);
+    if (options.story_id)           form.append("story_id",            options.story_id);
     const res = await fetch(apiUrl("/ingest/sources/upload"), {
       method: "POST",
+      headers: csrfHeaderFor("POST"),
       body: form,
     });
     if (!res.ok) throw new ApiError(res.status, await res.text());
@@ -433,9 +361,31 @@ export const ingestApi = {
       body: JSON.stringify(body),
     }),
   applyPackNewWorld: (id: string, body: { world_name: string; system_name?: string }) =>
-    req<{ pack_id: string; multiverse_id: string; universe_id: string; world_name: string; committed: number; errors: string[]; status: string }>(
+    req<{
+      pack_id: string;
+      multiverse_id: string;
+      universe_id: string;
+      world_name: string;
+      committed: number;
+      errors: string[];
+      status: string;
+      can_prepare_starting_situation?: boolean;
+    }>(
       `/ingest/packs/${id}/apply/new-world`,
       { method: "POST", body: JSON.stringify(body) },
+    ),
+  // MP-7 / join task 11: offer after apply/new-world — run the world seed
+  // against the new universe so an ingested book yields somewhere to stand.
+  prepareStartingSituation: (packId: string, universeId: string) =>
+    req<{
+      pack_id: string;
+      universe_id: string;
+      source?: string;
+      options?: Array<{ option_id?: string; title?: string; summary?: string }>;
+      materialized?: { location?: string; npcs?: Array<{ name?: string }> };
+    }>(
+      `/ingest/packs/${packId}/prepare-start`,
+      { method: "POST", body: JSON.stringify({ universe_id: universeId }) },
     ),
   applyPackExistingWorld: (packId: string, universeId: string, body: { mode?: string; auto_commit_llm?: boolean; entity_indices?: number[]; axiom_indices?: number[]; lore_indices?: number[]; resolved_conflicts?: object[] }) =>
     req<{ status: string; conflicts?: object[]; committed?: number; errors?: string[] }>(
@@ -472,6 +422,14 @@ export const ingestApi = {
 
   deleteJob: (id: string) =>
     req<void>(`/ingest/jobs/${id}`, { method: "DELETE" }),
+  resumeJob: (id: string) =>
+    req<{ job_id: string; status: string; message: string }>(`/ingest/jobs/${id}/resume`, { method: "POST" }),
+  listHeldClaims: (id: string) => req<HeldClaim[]>(`/ingest/jobs/${id}/held-claims`),
+  decideHeldClaim: (id: string, claimId: string, accept: boolean, statement?: string) =>
+    req<{ claims_for_review: number }>(`/ingest/jobs/${id}/held-claims/${encodeURIComponent(claimId)}`, {
+      method: "POST",
+      body: JSON.stringify({ accept, statement: statement ?? null }),
+    }),
   cancelJob: (id: string) =>
     req<{ job_id: string; status: string; message: string }>(`/ingest/jobs/${id}/cancel`, { method: "POST" }),
   purgeFailedJobs: () =>
@@ -495,6 +453,7 @@ export const ingestApi = {
     if (options.label) form.append("label", options.label);
     const res = await fetch(apiUrl("/ingest/assets/upload"), {
       method: "POST",
+      headers: csrfHeaderFor("POST"),
       body: form,
     });
     if (!res.ok) throw new ApiError(res.status, await res.text());
@@ -512,6 +471,7 @@ export const ingestApi = {
     form.append("file", file);
     const res = await fetch(apiUrl(`/ingest/assets/${id}/replace`), {
       method: "POST",
+      headers: csrfHeaderFor("POST"),
       body: form,
     });
     if (!res.ok) throw new ApiError(res.status, await res.text());
@@ -553,6 +513,7 @@ export const llmApi = {
       base_url: string;
       is_default: boolean;
       role: string;
+      embedding_provider_id: string;
     }>,
   ) =>
     req<LLMConnection>(`/llm/providers/${id}`, {
@@ -695,6 +656,7 @@ export const lorebookApi = {
     form.append("file", file);
     const res = await fetch(apiUrl("/lorebook/import"), {
       method: "POST",
+      headers: csrfHeaderFor("POST"),
       body: form,
     });
     if (!res.ok) {
@@ -734,11 +696,14 @@ export const searchApi = {
   universeSearch: (
     universeId: string,
     q: string,
-    opts?: { entity_type?: string; canon_level?: string; limit?: number },
-  ) =>
-    req<SemanticSearchResponse>(`/search/universes/${universeId}/search`, {
-      query: { q, ...opts },
-    }),
+    opts?: { entity_type?: string; canon_level?: string; limit?: number; signal?: AbortSignal },
+  ) => {
+    const { signal, ...query } = opts ?? {};
+    return req<SemanticSearchResponse>(`/search/universes/${universeId}/search`, {
+      query: { q, ...query },
+      signal,
+    });
+  },
 };
 
 export const dbApi = {
@@ -750,7 +715,7 @@ export const dbApi = {
 // ─── Entities ─────────────────────────────────────────────── 
 
 export const entitiesApi = {
-  listNPCs: (params?: { q?: string; entity_type?: string; limit?: number; offset?: number }) =>
+  listNPCs: (params?: { q?: string; entity_type?: string; universe_id?: string; limit?: number; offset?: number }) =>
     req<PaginatedNPCs>("/entities/npcs", { query: params as Record<string, string | number | undefined> }),
   batchDeleteEntities: (entity_ids: string[], opts?: { force?: boolean; continue_on_error?: boolean }) =>
     req<{ deleted_ids: string[]; deleted_count: number; errors: { entity_id: string; error: string }[] }>(
@@ -1040,8 +1005,19 @@ export const entitiesApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  deleteSystem: (id: string) =>
-    req<void>(`/entities/systems/${id}`, { method: "DELETE" }),
+  /** 409 while other users play with it, unless `force`. */
+  deleteSystem: (id: string, opts?: { force?: boolean }) =>
+    req<void>(`/entities/systems/${id}`, {
+      method: "DELETE",
+      query: opts?.force ? { force: "true" } : undefined,
+    }),
+  /** Admins only: put one of your systems in the public pool, or take one out. */
+  setSystemVisibility: (id: string, isPublic: boolean, opts?: { force?: boolean }) =>
+    req<RPGSystem>(`/entities/systems/${id}/visibility`, {
+      method: "PUT",
+      body: JSON.stringify({ is_public: isPublic }),
+      query: opts?.force ? { force: "true" } : undefined,
+    }),
   testSystem: (id: string) =>
     req<{ system_name: string; sheet: string; attributes: Record<string, unknown>; resources?: Record<string, unknown>; preview?: Record<string, unknown> }>(
       `/entities/systems/${id}/test`,
@@ -1070,11 +1046,18 @@ export const entitiesApi = {
     ),
   listCharacters: (systemId: string) =>
     req<Character[]>(`/entities/systems/${systemId}/characters`),
-  search: (q: string, limit?: number) =>
-    req<Array<{ id: string; name: string; type: string; description: string }>>(
-      "/entities/search",
-      { query: { q, limit } },
-    ),
+  // There is no /entities/search route; the owner-scoped entity list takes `q`.
+  search: async (q: string, limit?: number) => {
+    const page = await req<{
+      items: Array<{ id: string; name: string; entity_type: string; description?: string | null }>;
+    }>("/entities/npcs", { query: { q, limit } });
+    return page.items.map((i) => ({
+      id: i.id,
+      name: i.name,
+      type: i.entity_type,
+      description: i.description ?? "",
+    }));
+  },
   // ── Standalone Characters (Roleplay UI) ──
   listStandaloneCharacters: (params?: { limit?: number; offset?: number }) =>
     req<StandaloneCharacter[]>("/entities/characters", { query: params as Record<string, string | number | undefined> }),
@@ -1085,6 +1068,9 @@ export const entitiesApi = {
     description?: string;
     avatar_url?: string | null;
     personality?: string;
+    // G-6 — the portable-template fields.
+    voice?: string;
+    backstory_beats?: string[];
     gm_notes?: string;
     first_message?: string;
     is_ooc_persona?: boolean;
@@ -1113,6 +1099,7 @@ export const entitiesApi = {
     form.append("file", file);
     const res = await fetch(apiUrl("/entities/characters/import-card"), {
       method: "POST",
+      headers: csrfHeaderFor("POST"),
       body: form,
     });
     if (!res.ok) throw new ApiError(res.status, await res.text());
@@ -1158,7 +1145,7 @@ export const entitiesApi = {
 
   startCharacterConversation: (
     id: string,
-    body: { universe_id?: string } = {}
+    body: { universe_id?: string; persona_character_id?: string | null } = {}
   ) =>
     req<ConversationStart>(`/entities/characters/${id}/conversations`, {
       method: "POST",
@@ -1291,6 +1278,7 @@ export const universesApi = {
   deleteMultiverse: (id: string, opts?: { force?: boolean }) =>
     req<void>(`/universes/multiverses/${id}`, {
       method: "DELETE",
+      timeout: DELETE_WORLD_TIMEOUT_MS,
       query: opts?.force ? { force: "true" } : undefined,
     }),
 
@@ -1323,8 +1311,12 @@ export const universesApi = {
       method: "PUT",
       body: JSON.stringify(data),
     }),
+  /** What deleting the world would take with it. */
+  getUniverseContents: (id: string) =>
+    req<{ scenes: number; chats: number; memories: number }>(`/universes/universes/${id}/contents`),
+  /** The world and everything in it: chats, memories, scenes, records and files. */
   deleteUniverse: (id: string) =>
-    req<void>(`/universes/universes/${id}`, { method: "DELETE" }),
+    req<void>(`/universes/universes/${id}`, { method: "DELETE", timeout: DELETE_WORLD_TIMEOUT_MS }),
 
   // ── Snapshots, Fork & Seed ────────────────────────────────
   seedUniverse: (universeId: string, data: {
@@ -1449,6 +1441,16 @@ export const storiesApi = {
     req<StoryThread[]>(`/stories/${storyId}/threads`, {
       query: { only_open: String(onlyOpen) },
     }),
+  updateThread: (
+    storyId: string,
+    threadId: string,
+    action: "resolve" | "dismiss" | "note",
+    note?: string,
+  ) =>
+    req<StoryThread>(`/stories/${storyId}/threads/${threadId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ action, note: note ?? null }),
+    }),
   getSceneTurns: (sceneId: string, limit = 30) =>
     req<SceneTurn[]>(`/scenes/${sceneId}/turns`, { query: { limit } }),
   patchStory: (
@@ -1458,6 +1460,13 @@ export const storiesApi = {
     req<StoryResponse>(`/stories/${storyId}`, {
       method: "PATCH",
       body: JSON.stringify(data),
+    }),
+  // CF-12 — campaign-level (story-arc) recap.
+  getArcRecap: (storyId: string) => req<ArcRecap>(`/stories/${storyId}/arc-recap`),
+  refreshArcRecap: (storyId: string, detail: ArcRecapDetail = "standard") =>
+    req<ArcRecap>(`/stories/${storyId}/arc-recap`, {
+      method: "POST",
+      body: JSON.stringify({ detail }),
     }),
 };
 
@@ -1521,10 +1530,66 @@ export const gmApi = {
       body: JSON.stringify({ universe_id: universeId, story_id: storyId, max_hooks: maxHooks }),
     }),
 
-  detectContradictions: (universeId: string, focusEntityId?: string) =>
+  detectContradictions: (
+    universeId: string,
+    options?: {
+      focusEntityId?: string;
+      scope?: "universe" | "story" | "scene";
+      storyId?: string;
+      sceneId?: string;
+      signal?: AbortSignal;
+    },
+  ) =>
     req<{ contradictions: Contradiction[] }>("/gm/contradictions", {
       method: "POST",
-      body: JSON.stringify({ universe_id: universeId, focus_entity_id: focusEntityId }),
+      body: JSON.stringify({
+        universe_id: universeId,
+        focus_entity_id: options?.focusEntityId ?? null,
+        scope: options?.scope ?? "universe",
+        story_id: options?.storyId ?? null,
+        scene_id: options?.sceneId ?? null,
+      }),
+      signal: options?.signal,
+    }),
+
+  resolveContradiction: (body: {
+    universe_id: string;
+    story_id?: string | null;
+    scene_id?: string | null;
+    fact_a: string;
+    fact_b: string;
+    conflict_type?: string;
+    resolution: "retcon_older" | "retcon_newer" | "apparent_contradiction" | "explanation_fact";
+    explanation: string;
+  }) =>
+    req<{ proposal_id: string }>("/gm/contradictions/resolve", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  saveHook: (body: {
+    universe_id: string;
+    story_id: string;
+    title: string;
+    description: string;
+    urgency?: string;
+    potential_outcomes?: string[];
+    connected_threads?: string[];
+  }) =>
+    req<{ thread_id: string }>("/gm/hooks/save", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  generatePrepItem: (body: {
+    universe_id: string;
+    story_id: string;
+    category: string;
+    description: string;
+  }) =>
+    req<{ content: string }>("/gm/session-prep/generate-item", {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
 
   generateSessionPrep: (universeId: string, storyId: string, sessionNumber?: number) =>
@@ -1535,7 +1600,7 @@ export const gmApi = {
 
   generateHandout: (
     universeId: string,
-    options?: { handout_type?: string; focus_entity_id?: string; tone?: string; spoiler_level?: string },
+    options?: { handout_type?: string; focus_entity_id?: string; tone?: string; spoiler_level?: string; story_id?: string },
   ) =>
     req<{ handout: Handout }>("/gm/handouts", {
       method: "POST",
@@ -1545,6 +1610,7 @@ export const gmApi = {
         focus_entity_id: options?.focus_entity_id,
         tone: options?.tone ?? "mysterious",
         spoiler_level: options?.spoiler_level ?? "safe",
+        story_id: options?.story_id,
       }),
     }),
 
@@ -1563,10 +1629,53 @@ export const gmApi = {
       body: JSON.stringify({ universe_id: universeId, entry_text: entryText }),
     }),
 
-  captureInsights: (universeId: string, entryText: string) =>
+  captureInsights: (
+    universeId: string,
+    entryText: string,
+    context?: {
+      session_id?: string | null;
+      entry_id?: string | null;
+      story_id?: string | null;
+      scene_id?: string | null;
+      signal?: AbortSignal;
+    },
+  ) =>
     req<CaptureInsight>("/gm/capture/insights", {
       method: "POST",
-      body: JSON.stringify({ universe_id: universeId, entry_text: entryText }),
+      body: JSON.stringify({
+        universe_id: universeId,
+        entry_text: entryText,
+        session_id: context?.session_id ?? null,
+        entry_id: context?.entry_id ?? null,
+        story_id: context?.story_id ?? null,
+        scene_id: context?.scene_id ?? null,
+      }),
+      signal: context?.signal,
+    }),
+
+  // G03 (CF-1 amendment) — mid-session strike/edit of captured entries.
+  updateSessionEntry: (
+    entryId: string,
+    body: {
+      universe_id: string;
+      text: string;
+      story_id?: string | null;
+      scene_id?: string | null;
+    },
+  ) =>
+    req<SessionLogEntryPatchResponse>(`/gm/session-log/entries/${entryId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+
+  strikeSessionEntry: (entryId: string) =>
+    req<SessionLogEntryStrikeResponse>(`/gm/session-log/entries/${entryId}`, {
+      method: "DELETE",
+    }),
+
+  restoreSessionEntry: (entryId: string) =>
+    req<SessionLogEntryRestoreResponse>(`/gm/session-log/entries/${entryId}/restore`, {
+      method: "POST",
     }),
 
   // P2.3 — per-universe scratchpad (server-backed; replaces localStorage)
@@ -1578,6 +1687,37 @@ export const gmApi = {
     req<{ universe_id: string; content: string; updated_at: string }>(
       `/gm/notes/${universeId}`,
       { method: "PUT", body: JSON.stringify({ content }) },
+    ),
+
+  // CF-14 — player-facing share links (owner-checked server-side)
+  shareLink: (universeId: string, storyId: string) =>
+    req<ShareLink>("/gm/share/link", {
+      query: { universe_id: universeId, story_id: storyId },
+    }),
+  sharePublish: (body: {
+    universe_id: string;
+    story_id: string;
+    artifact_type: ShareArtifactType;
+    title: string;
+    content: string;
+    spoiler_level?: "party" | "character";
+    scope_character_id?: string | null;
+    source_fact_ids?: string[];
+    session_id?: string | null;
+  }) =>
+    req<SharePublishResult>(
+      "/gm/share/publish",
+      withCsrf({ method: "POST", body: JSON.stringify(body) }),
+    ),
+  shareUnpublish: (body: { universe_id: string; artifact_id: string }) =>
+    req<{ artifact_id: string; published: boolean }>(
+      "/gm/share/unpublish",
+      withCsrf({ method: "POST", body: JSON.stringify(body) }),
+    ),
+  shareRevoke: (body: { universe_id: string; story_id: string }) =>
+    req<{ story_id: string; revoked: boolean }>(
+      "/gm/share/revoke",
+      withCsrf({ method: "POST", body: JSON.stringify(body) }),
     ),
 };
 
@@ -1644,6 +1784,59 @@ export const templatesApi = {
 };
 
 // ─── Random Tables (M-33, DL-21) ────────────────────────────
+
+/**
+ * Portable character templates (G-6 / P&F §6).
+ *
+ * A template is a user-library document: who a player character is, without
+ * the mechanics of any particular world.
+ */
+export const characterTemplatesApi = {
+  list: (params?: { name_contains?: string; limit?: number; offset?: number }) =>
+    req<CharacterTemplateListResponse>("/characters/templates", {
+      query: params as Record<string, string | number | undefined>,
+    }),
+  create: (data: CharacterTemplateCreate) =>
+    req<CharacterTemplate>("/characters/templates", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  get: (id: string) => req<CharacterTemplate>(`/characters/templates/${id}`),
+  update: (id: string, data: Partial<CharacterTemplateCreate>) =>
+    req<CharacterTemplate>(`/characters/templates/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    }),
+  remove: (id: string) => req<void>(`/characters/templates/${id}`, { method: "DELETE" }),
+};
+
+export const marketplaceApi = {
+  list: (params?: { kind?: ListingKind; q?: string; tag?: string; mine?: boolean; limit?: number; offset?: number }) =>
+    req<MarketplaceListingPage>("/marketplace/listings", {
+      query: params as Record<string, string | number | boolean | undefined>,
+    }),
+  get: (id: string) => req<MarketplaceListingDetail>(`/marketplace/listings/${id}`),
+  publish: (body: MarketplacePublishRequest) =>
+    req<MarketplaceListingDetail>("/marketplace/listings", {
+      method: "POST",
+      body: JSON.stringify(body),
+      timeout: 120_000,
+    }),
+  update: (id: string, body: { title?: string; summary?: string; tags?: string[] }) =>
+    req<MarketplaceListingDetail>(`/marketplace/listings/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  republish: (id: string, attest = false) =>
+    req<MarketplaceListingDetail>(`/marketplace/listings/${id}/republish`, {
+      method: "POST",
+      body: JSON.stringify({ attest }),
+      timeout: 120_000,
+    }),
+  unlist: (id: string) => req<MarketplaceListingDetail>(`/marketplace/listings/${id}/unlist`, { method: "POST" }),
+  relist: (id: string) => req<MarketplaceListingDetail>(`/marketplace/listings/${id}/relist`, { method: "POST" }),
+  remove: (id: string) => req<MarketplaceListingDetail>(`/marketplace/listings/${id}/remove`, { method: "POST" }),
+  restore: (id: string) => req<MarketplaceListingDetail>(`/marketplace/listings/${id}/restore`, { method: "POST" }),
+  importListing: (id: string) =>
+    req<MarketplaceImportResult>(`/marketplace/listings/${id}/import`, { method: "POST", timeout: 300_000 }),
+};
 
 export const randomTablesApi = {
   list: (universeId?: string, tableType?: string, limit = 50, offset = 0) => {
@@ -1766,10 +1959,10 @@ export const canonApi = {
     }),
 
   /** Accept a single proposal. */
-  acceptProposal: (proposalId: string, reason: string) =>
+  acceptProposal: (proposalId: string, reason: string, overrideReason?: string) =>
     req<ProposalItem>(`/canon-review/${proposalId}/accept`, {
       method: "POST",
-      query: { reason },
+      query: { reason, ...(overrideReason ? { override_reason: overrideReason } : {}) },
     }),
 
   /** Reject a single proposal. */
@@ -1777,6 +1970,20 @@ export const canonApi = {
     req<ProposalItem>(`/canon-review/${proposalId}/reject`, {
       method: "POST",
       query: { reason },
+    }),
+
+  /** Defer a pending proposal without making a final verdict (CF-8). */
+  deferProposal: (proposalId: string, reason: string) =>
+    req<ProposalItem>(`/canon-review/${proposalId}/defer`, {
+      method: "POST",
+      body: JSON.stringify({ reason, deferred_by: "GM" }),
+    }),
+
+  /** Edit a pending proposal before accepting or rejecting it (CF-8). */
+  editProposal: (proposalId: string, contentPatch: Record<string, unknown>, reason?: string) =>
+    req<ProposalItem>(`/canon-review/${proposalId}/edit`, {
+      method: "POST",
+      body: JSON.stringify({ content_patch: contentPatch, reason: reason ?? null, edited_by: "GM" }),
     }),
 
   /** Apply a batch of accept/reject verdicts in one call. */
@@ -1877,6 +2084,279 @@ export interface HealthCheck {
 }
 
 export const systemApi = {
-  /** Get backend health status. */
-  getHealth: () => req<HealthCheck>("/health", { query: { deep: "true" }, timeout: 8000 }),
+  /**
+   * Get backend health status. The deep check (per-database status) is
+   * operator-only; for everyone else the server answers 401/403, which means
+   * it is up — so fall back to the public liveness check rather than report
+   * the backend as offline.
+   */
+  getHealth: async (): Promise<HealthCheck> => {
+    try {
+      return await req<HealthCheck>("/health", { query: { deep: "true" }, timeout: 8000 });
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        return req<HealthCheck>("/health", { timeout: 8000 });
+      }
+      throw err;
+    }
+  },
+};
+
+// ─── Auth & admin console ────────────────────────────────────
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  username: string;
+  display_name: string;
+  is_admin: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuthMode {
+  auth_disabled: boolean;
+  user: AuthUser;
+}
+
+export interface AuthConfig {
+  auth_disabled: boolean;
+  google_oauth: boolean;
+  /** MONITOR_SIGNUP_MODE is "open" — self-serve account creation allowed. */
+  signup_open: boolean;
+  /** MONITOR_SIGNUP_MODE is "invite" — signup requires a valid invite token. */
+  signup_invite_only: boolean;
+  /** True iff SMTP is configured, i.e. the email password-reset path works. */
+  email_reset: boolean;
+}
+
+export interface AuthSession {
+  token_hash_prefix: string;
+  created_at: string;
+  expires_at: string;
+  last_seen_at: string | null;
+  current: boolean;
+}
+
+export interface ApiToken {
+  id: string;
+  name: string;
+  token_prefix: string;
+  created_at: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface ApiTokenCreated extends Omit<ApiToken, "last_used_at" | "revoked_at"> {
+  /** Raw token — returned exactly once at creation, never again. */
+  token: string;
+}
+
+export interface Invite {
+  id: string;
+  email: string | null;
+  created_at: string;
+  expires_at: string;
+  used_at: string | null;
+  revoked_at: string | null;
+  created_by: string | null;
+}
+
+export interface InviteCreated {
+  id: string;
+  token: string;
+  /** Frontend path, e.g. "/login?invite=<token>" — prepend an origin to share. */
+  url_path: string;
+  expires_at: string;
+}
+
+export interface PasswordResetLink {
+  token: string;
+  /** Frontend path, e.g. "/reset-password?token=<token>". */
+  url_path: string;
+  expires_at: string;
+}
+
+export interface UsageEntry {
+  user_id: string;
+  username: string;
+  email: string;
+  tokens: number;
+  calls: number;
+  daily_token_cap: number | null;
+  daily_call_cap: number | null;
+  exempt: boolean;
+}
+
+export interface UsageSummary {
+  day: string;
+  users: UsageEntry[];
+}
+
+export interface AdminUser {
+  id: string;
+  email: string;
+  username: string;
+  display_name: string;
+  is_admin: boolean;
+  is_banned: boolean;
+  banned_reason: string | null;
+  email_verified: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminUserList {
+  users: AdminUser[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+/** Read the double-submit CSRF cookie (readable by JS by design). */
+export function csrfToken(): string | null {
+  if (typeof document === "undefined") return null;
+  const m = document.cookie.match(/(?:^|;\s*)monitor_csrf=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/**
+ * The double-submit CSRF header for a state-changing request.
+ *
+ * With auth enabled, the backend rejects every cookie-authenticated unsafe
+ * request whose X-CSRF-Token header does not match the monitor_csrf cookie.
+ * Every write path (req() and the direct multipart/stream fetches) sends it.
+ */
+export function csrfHeaderFor(method?: string): Record<string, string> {
+  if (SAFE_METHODS.has((method ?? "GET").toUpperCase())) return {};
+  const token = csrfToken();
+  return token ? { "X-CSRF-Token": token } : {};
+}
+
+function withCsrf(opts?: RequestInit): RequestInit {
+  const token = csrfToken();
+  if (!token) return opts ?? {};
+  return {
+    ...opts,
+    headers: { "X-CSRF-Token": token, ...(opts?.headers ?? {}) },
+  };
+}
+
+export const authApi = {
+  config: () => req<AuthConfig>("/auth/config"),
+  me: () => req<AuthMode>("/auth/me"),
+  login: (login: string, password: string) =>
+    req<AuthUser>("/auth/login", withCsrf({
+      method: "POST",
+      body: JSON.stringify({ login, password }),
+    })),
+  signup: (email: string, username: string, password: string, display_name = "", invite_token?: string) =>
+    req<AuthUser>("/auth/signup", withCsrf({
+      method: "POST",
+      body: JSON.stringify({
+        email,
+        username,
+        password,
+        display_name,
+        ...(invite_token ? { invite_token } : {}),
+      }),
+    })),
+  logout: () => req<{ ok: boolean }>("/auth/logout", withCsrf({ method: "POST" })),
+  /** Change password; revokes every other session of the caller. */
+  changePassword: (current_password: string, new_password: string) =>
+    req<{ ok: boolean; other_sessions_revoked?: number }>("/auth/password", withCsrf({
+      method: "POST",
+      body: JSON.stringify({ current_password, new_password }),
+    })),
+  /** Always resolves 202 {ok:true} for any input (no user enumeration). */
+  forgotPassword: (login: string) =>
+    req<{ ok: boolean }>("/auth/password/forgot", withCsrf({
+      method: "POST",
+      body: JSON.stringify({ login }),
+    })),
+  /** Single-use token, <=1h old; revokes ALL sessions of the user. */
+  resetPassword: (token: string, new_password: string) =>
+    req<{ ok: boolean }>("/auth/password/reset", withCsrf({
+      method: "POST",
+      body: JSON.stringify({ token, new_password }),
+    })),
+  listSessions: () => req<{ sessions: AuthSession[] }>("/auth/sessions"),
+  /** Revoke one session by its token hash prefix (never the raw token). */
+  revokeSession: (tokenHashPrefix: string) =>
+    req<void>(`/auth/sessions/${encodeURIComponent(tokenHashPrefix)}`,
+      withCsrf({ method: "DELETE" })),
+  /** Revoke every session of the caller, including the current one. */
+  revokeAllSessions: () => req<void>("/auth/sessions", withCsrf({ method: "DELETE" })),
+  listTokens: () => req<ApiToken[]>("/auth/tokens"),
+  createToken: (name: string, expires_at?: string | null) =>
+    req<ApiTokenCreated>("/auth/tokens", withCsrf({
+      method: "POST",
+      body: JSON.stringify({ name, expires_at: expires_at ?? null }),
+    })),
+  revokeToken: (tokenId: string) =>
+    req<void>(`/auth/tokens/${tokenId}`, withCsrf({ method: "DELETE" })),
+  /** Full-page navigation to the Google consent screen. */
+  googleLoginUrl: () => apiUrl("/auth/oauth/google"),
+};
+
+export const adminApi = {
+  listUsers: (q?: string, limit = 50, offset = 0) =>
+    req<AdminUserList>("/admin/users", { query: { q: q || undefined, limit, offset } }),
+  ban: (userId: string, reason?: string) =>
+    req<AdminUser>(`/admin/users/${userId}/ban`,
+      withCsrf({ method: "POST", body: JSON.stringify({ reason: reason ?? null }) })),
+  unban: (userId: string) =>
+    req<AdminUser>(`/admin/users/${userId}/unban`, withCsrf({ method: "POST" })),
+  setRole: (userId: string, isAdmin: boolean) =>
+    req<AdminUser>(`/admin/users/${userId}/role`,
+      withCsrf({ method: "POST", body: JSON.stringify({ is_admin: isAdmin }) })),
+  /** Issue a one-time admin password-reset link (works without SMTP). */
+  resetUserPassword: (userId: string) =>
+    req<PasswordResetLink>(`/admin/users/${userId}/password-reset`,
+      withCsrf({ method: "POST" })),
+  /** Revoke every session of the target user (204). */
+  revokeUserSessions: (userId: string) =>
+    req<void>(`/admin/users/${userId}/revoke-sessions`, withCsrf({ method: "POST" })),
+  listInvites: () => req<{ invites: Invite[] }>("/admin/invites"),
+  createInvite: (email?: string, expires_in_hours = 168) =>
+    req<InviteCreated>("/admin/invites", withCsrf({
+      method: "POST",
+      body: JSON.stringify({ email: email || null, expires_in_hours }),
+    })),
+  /** Revoke an invite (204). */
+  revokeInvite: (inviteId: string) =>
+    req<void>(`/admin/invites/${inviteId}`, withCsrf({ method: "DELETE" })),
+  usage: () => req<UsageSummary>("/admin/usage"),
+  setUsageLimits: (
+    userId: string,
+    limits: { daily_token_cap?: number | null; daily_call_cap?: number | null; exempt?: boolean },
+  ) =>
+    req<UsageEntry>(`/admin/usage/${userId}/limits`,
+      withCsrf({ method: "PUT", body: JSON.stringify(limits) })),
+};
+
+// ─── Player-facing share links (CF-14 / G07) ────────────────
+// Public surface: the unguessable token in the path is the credential —
+// no session, no CSRF. Export URLs are plain <a download> links.
+
+export const shareApi = {
+  view: (token: string, viewerCharacter?: string | null) =>
+    req<PlayerShareView>(`/share/${encodeURIComponent(token)}`, {
+      query: viewerCharacter ? { viewer_character: viewerCharacter } : undefined,
+    }),
+  recap: (token: string, artifactId: string, viewerCharacter?: string | null) =>
+    req<SharedArtifact>(`/share/${encodeURIComponent(token)}/recap/${artifactId}`, {
+      query: viewerCharacter ? { viewer_character: viewerCharacter } : undefined,
+    }),
+  handout: (token: string, artifactId: string, viewerCharacter?: string | null) =>
+    req<SharedArtifact>(`/share/${encodeURIComponent(token)}/handout/${artifactId}`, {
+      query: viewerCharacter ? { viewer_character: viewerCharacter } : undefined,
+    }),
+  exportUrl: (token: string, artifactId: string, viewerCharacter?: string | null) => {
+    const base = apiUrl(`/share/${encodeURIComponent(token)}/export/${artifactId}.md`);
+    return viewerCharacter ? `${base}?viewer_character=${encodeURIComponent(viewerCharacter)}` : base;
+  },
 };

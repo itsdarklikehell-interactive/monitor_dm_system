@@ -1,3 +1,5 @@
+import structlog
+
 import asyncio
 import logging
 import re
@@ -9,6 +11,8 @@ from monitor_agents.llm_errors import classify_llm_error
 from monitor_agents.loops.scene_support import strip_entity_tags
 from monitor_agents.services.roleplay_error_recorder import RoleplayErrorRecorder
 from monitor_data.schemas.roleplay_errors import RoleplayErrorCategory, RoleplayErrorSource
+
+log = structlog.get_logger()
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +127,32 @@ def is_begin_story_command(text: str) -> bool:
     return normalized in _BEGIN_STORY_PHRASES
 
 
+async def confirms_agreements(text: str, agreements: dict[str, Any] | None) -> bool:
+    """True when the player's reply accepts the Session Zero agreements.
+
+    The exact command phrases ("begin story", "confirm", "looks good") still
+    confirm without a model call. Any other wording is judged by a typed
+    model call, because the phrase list alone turned "Yes, that's all fine.
+    Let's begin." into an endless revision loop (live play 2026-12-01). When
+    no judgment can be made the reply stays a revision, as before.
+    """
+    if is_begin_story_command(text):
+        return True
+    raw = (text or "").strip()
+    if not raw or _OOC_BLOCK_RE.match(raw):
+        return False
+    from monitor_agents.session_zero import judge_agreement_reply
+
+    summary = ""
+    if isinstance(agreements, dict):
+        summary = "; ".join(
+            f"{key}: {value}"
+            for key in ("story_premise", "pc_role", "themes", "tone", "pacing", "lines", "veils")
+            if (value := agreements.get(key))
+        )
+    return bool(await judge_agreement_reply(agreements_summary=summary, reply=raw))
+
+
 def session_facts_block(session: dict[str, Any]) -> str:
     """Compact facts the pre-play stages stored on the session.
 
@@ -158,6 +188,28 @@ def session_facts_block(session: dict[str, Any]) -> str:
         lines.append("Player direction (established by the player, treat as true):")
         lines.extend(f"- {note}" for note in notes[-20:])
     return "\n".join(lines)
+
+
+async def fetch_module_intro(session: dict[str, Any]) -> str:
+    """The session pack's authored verbatim opening, or ``""``.
+
+    One implementation of the G-2 contract (join task 12): only a
+    substantive read-aloud intro (>40 chars) counts. Shared by the pre-play
+    finalize and the chat-opening cold-open path, which used to carry a copy
+    each.
+    """
+    pack_id_raw = session.get("pack_id")
+    if not pack_id_raw:
+        return ""
+    try:
+        from monitor_data.tools.mongodb_tools import mongodb_get_knowledge_pack
+
+        pack = await asyncio.to_thread(mongodb_get_knowledge_pack, uuid.UUID(str(pack_id_raw)))
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in fetch_module_intro)
+        log.debug("module_intro_fetch_failed", error=str(exc))
+        return ""
+    intro = (getattr(pack, "intro_text", None) or "").strip()
+    return intro if len(intro) > 40 else ""
 
 
 # ---------------------------------------------------------------------------
@@ -333,6 +385,9 @@ def _persist_generated_entity(
             properties={
                 "role": role,
                 "concept": preview.get("concept") or preview.get("description") or "",
+                "backstory": preview.get("backstory") or "",
+                "personality": preview.get("personality") or "",
+                "voice": preview.get("voice") or "",
                 "generation_source": source_meta.get("source_type"),
                 "system_name": preview.get("system_name") or source_meta.get("source_label"),
                 "tier": preview.get("tier"),
@@ -432,6 +487,15 @@ def persist_session_character(
         if entity_id not in controlled:
             controlled.append(entity_id)
         session["controlled_character_ids"] = controlled
+        if persona_id:
+            try:
+                from monitor_data.tools.mongodb_tools.character_templates import (
+                    mongodb_increment_character_template_usage,
+                )
+
+                mongodb_increment_character_template_usage(str(persona_id))
+            except Exception as exc:  # noqa: BLE001  # reason: usage accounting must not roll back a persisted character (in persist_session_character)
+                log.warning("preplay.template_usage_increment_failed", error=str(exc))
     return saved
 
 
@@ -440,16 +504,21 @@ def _seed_answers_from_persona(persona: dict[str, Any]) -> list[dict[str, str]]:
     seed: list[dict[str, str]] = []
     name = str(persona.get("name") or "").strip()
     description = str(persona.get("description") or "").strip()
+    # A template carries its summary in `concept` (its `description` is empty);
+    # a persona carries it in `description`. Accept either.
+    concept = str(persona.get("concept") or "").strip()
     personality = str(persona.get("personality") or "").strip()
+    voice = str(persona.get("voice") or "").strip()
     first_message = str(persona.get("first_message") or "").strip()
+    backstory_beats = [str(beat).strip() for beat in (persona.get("backstory_beats") or []) if str(beat).strip()]
 
     if name:
         seed.append({"question": "What are you called?", "answer": name, "category": "name"})
-    if description:
+    if description or concept:
         seed.append(
             {
                 "question": "Who are you, in broad strokes?",
-                "answer": description,
+                "answer": description or concept,
                 "category": "origin",
             }
         )
@@ -461,6 +530,22 @@ def _seed_answers_from_persona(persona: dict[str, Any]) -> list[dict[str, str]]:
                 "category": "custom",
             }
         )
+    if voice:
+        seed.append(
+            {
+                "question": "How do you speak?",
+                "answer": voice,
+                "category": "custom",
+            }
+        )
+    if backstory_beats:
+        seed.append(
+            {
+                "question": "What happened before the story began?",
+                "answer": "\n".join(f"- {beat}" for beat in backstory_beats),
+                "category": "background",
+            }
+        )
     if first_message:
         seed.append(
             {
@@ -470,6 +555,60 @@ def _seed_answers_from_persona(persona: dict[str, Any]) -> list[dict[str, str]]:
             }
         )
     return seed
+
+
+# ---------------------------------------------------------------------------
+# World-seed start options (Phase 2 guided start)
+# ---------------------------------------------------------------------------
+
+
+async def ensure_start_options(session: dict[str, Any]) -> list[dict[str, Any]]:
+    """Run WorldSeed once per session and cache the options on the session.
+
+    The cache lives on the persisted session dict, so a backend restart
+    re-asks the same question with the same options instead of regenerating
+    a different set. Failures record through ``RoleplayErrorRecorder`` and
+    degrade to no options (the legacy question path takes over).
+    """
+    existing = session.get("start_options")
+    if isinstance(existing, list) and existing:
+        return [option for option in existing if isinstance(option, dict)]
+
+    universe_id = session.get("universe_id") or session.get("world_id")
+    if not universe_id:
+        return []
+
+    pack_ids = [
+        str(value)
+        for value in (session.get("pack_id"), session.get("system_source_id"))
+        if value and str(value).strip()
+    ]
+    try:
+        from monitor_agents.world_seed import WorldSeed
+
+        result = await WorldSeed().generate_start_options(
+            universe_id=str(universe_id),
+            pack_ids=pack_ids,
+            system_name=session.get("system_label"),
+            tone=session.get("tone"),
+        )
+    except Exception as exc:  # noqa: BLE001  # reason: a failed seed degrades to no options, never a failed session (in ensure_start_options)
+        log.warning("preplay.start_options_failed", error=str(exc))
+        info = classify_llm_error(exc)
+        await RoleplayErrorRecorder.record(
+            source=RoleplayErrorSource.PREPLAY,
+            category=RoleplayErrorCategory.LLM,
+            message=info.message,
+            fatal=False,
+            llm_error_class=info.error_class.value,
+            universe_id=_safe_universe_uuid(session),
+        )
+        return []
+
+    options = [option.model_dump(mode="json") for option in result.options]
+    session["start_options"] = options
+    session["start_options_source"] = result.source
+    return options
 
 
 # ---------------------------------------------------------------------------
@@ -570,7 +709,7 @@ async def _compose_ooc_answer(
                     f"Mechanically, I'd usually call for **{stat_name}** using **{core_formula}**. "
                     f"For a risky attempt, expect pressure around **{dc}** unless the fiction changes it."
                 )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _compose_ooc_answer)
             logger.debug("answer_ooc_question mechanical hint failed: %s", exc)
             info = classify_llm_error(exc)
             await RoleplayErrorRecorder.record(
@@ -601,8 +740,8 @@ async def _compose_ooc_answer(
             desc = (r.get("desc") or "")[:120]
             if name:
                 archetype_lines.append(f"{name}: {desc}" if desc else name)
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _compose_ooc_answer)
+        log.debug("archetype listing failed", exc_info=True)
 
     # Try LLM answer — a dedicated meta-voice signature, NOT the narration
     # pipeline (which is prompted to produce fiction and sometimes answered
@@ -627,7 +766,7 @@ async def _compose_ooc_answer(
             if mechanical_hint and mechanical_hint.lower() not in answer.lower():
                 return f"{answer}\n\n{mechanical_hint}"
             return answer
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _compose_ooc_answer)
         logger.debug("answer_ooc_question LLM failed: %s", exc)
         info = classify_llm_error(exc)
         await RoleplayErrorRecorder.record(
@@ -678,7 +817,7 @@ async def _generate_prologue(session: dict[str, Any], summary_text: str) -> str:
         )
         if prologue and len(prologue) > 40:
             return prologue
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _generate_prologue)
         logger.debug("_generate_prologue LLM call failed: %s", exc)
         info = classify_llm_error(exc)
         await RoleplayErrorRecorder.record(
@@ -743,7 +882,7 @@ def resolve_authored_questions(
             )
             if isinstance(system_doc, dict) and system_doc.get("system_id"):
                 system_id = uuid.UUID(str(system_doc["system_id"]))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _entries_to_questions)
             logger.debug("prompt-collection: system_id resolve failed: %s", exc)
 
         universe_id = session.get("universe_id")
@@ -751,14 +890,19 @@ def resolve_authored_questions(
 
         for filt in (
             PromptCollectionFilter(category=category, universe_id=universe_uuid) if universe_uuid else None,
-            PromptCollectionFilter(category=category, system_id=system_id) if system_id else None,
+            # A system is shared; the collections other users bound to their worlds are not.
+            PromptCollectionFilter(
+                category=category, system_id=system_id, universe_ids=[universe_uuid] if universe_uuid else []
+            )
+            if system_id
+            else None,
         ):
             if filt is None:
                 continue
             listing = mongodb_list_prompt_collections(filt)
             if listing.collections:
                 return _entries_to_questions(listing.collections[0])
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _entries_to_questions)
         logger.debug("resolve_authored_questions(%s) failed: %s", category, exc)
 
     return []

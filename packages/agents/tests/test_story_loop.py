@@ -263,7 +263,7 @@ class TestRunSceneNode:
 class TestTransitionSceneNode:
     @pytest.mark.asyncio
     async def test_transition_creates_next_scene(self):
-        """transition_scene creates a new scene and increments counter."""
+        """transition_scene creates a new scene and leaves the counter alone."""
         (StoryState, *_) = _import_story_loop()
         scene0 = uuid4()
         state = StoryState(
@@ -285,7 +285,9 @@ class TestTransitionSceneNode:
 
         assert result["current_scene_id"] == new_scene_id
         assert new_scene_id in result["scenes"]
-        assert result["scenes_completed"] == 2
+        # The caller counts the scene it just finished; the transition only
+        # opens the next one.
+        assert result["scenes_completed"] == 1
 
     @pytest.mark.asyncio
     async def test_transition_noop_when_story_complete(self):
@@ -531,8 +533,13 @@ class TestStoryLoopPlanning:
 
         from monitor_agents.loops.story_loop import StoryLoop, StoryState
 
-        # Mock DSPy module
-        with patch("monitor_agents.story.story.StoryPlannerModule.forward") as mock_forward:
+        import contextlib
+
+        # Mock DSPy module, and the model binding it now runs inside
+        with (
+            patch("monitor_agents.story.story.StoryPlannerModule.forward") as mock_forward,
+            patch("monitor_agents.dspy_runtime.dspy_context_for", lambda *a, **k: contextlib.nullcontext()),
+        ):
             mock_forward.return_value = {
                 "next_scene_type": "combat",
                 "plot_hook": "The goblins ambush the party.",

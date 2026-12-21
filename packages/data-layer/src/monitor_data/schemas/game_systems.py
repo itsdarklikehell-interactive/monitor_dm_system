@@ -387,6 +387,23 @@ class ActionTypeDef(BaseModel):
     )
 
 
+class EncounterDifficulty(BaseModel):
+    """The difficulty verdict for a proposed encounter (CF-13).
+
+    Carries its own working: the threat, the party budget and the ratio
+    that produced the label, so the GM can see the arithmetic rather than
+    take the word for it.
+    """
+
+    label: str = Field(default="unrated", max_length=32)
+    rationale: str = Field(default="", max_length=2000)
+    threat: float = 0.0
+    party_budget: float = 0.0
+    ratio: float | None = None
+    basis: str = Field(default="unrated", max_length=32)
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
 class ActionEconomy(BaseModel):
     """Definitions for turn structure and available action buckets."""
 
@@ -849,6 +866,8 @@ class GameSystemResponse(BaseModel):
     random_tables: list[UUID] = Field(default_factory=list)
     source_document_id: UUID | None = None
     is_builtin: bool
+    owner_id: str | None = Field(None, description="The user it belongs to; None for built-in systems")
+    is_public: bool = Field(default=False, description="Published by an admin for every user to read")
     hand_authored: bool = Field(default=False)
     needs_review: bool = Field(default=False)
     degenerate_reason: str | None = None

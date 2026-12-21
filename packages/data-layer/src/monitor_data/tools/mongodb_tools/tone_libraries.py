@@ -27,6 +27,7 @@ from monitor_data.schemas.tone_libraries import (
     ToneLibraryResponse,
     ToneLibraryUpdate,
 )
+from monitor_data.tenancy import acting_owner, assert_universe_write
 
 # =============================================================================
 # INTERNAL HELPERS
@@ -66,6 +67,10 @@ def mongodb_create_tone_library(params: ToneLibraryCreate) -> ToneLibraryRespons
     Returns:
         ToneLibraryResponse with created library data.
     """
+    # Universe-bound libraries assert the acting owner; global/builtin rows
+    # (no universe) stay shared — HTTP writes for those are admin-gated.
+    if params.universe_id is not None:
+        assert_universe_write(params.universe_id, resource="tone_library")
     client = get_mongodb_client()
     library_id = uuid4()
 
@@ -130,6 +135,7 @@ def mongodb_get_default_tone_library() -> ToneLibraryResponse | None:
 def mongodb_list_tone_libraries(
     pack_id: UUID | None = None,
     universe_id: UUID | None = None,
+    universe_ids: list[UUID] | None = None,
     is_default: bool | None = None,
     limit: int = 50,
     offset: int = 0,
@@ -156,6 +162,15 @@ def mongodb_list_tone_libraries(
         query["pack_id"] = str(pack_id)
     if universe_id:
         query["universe_id"] = str(universe_id)
+    if universe_ids is not None:
+        # Ownership allowlist plus global rows (null/missing universe_id);
+        # an empty owned list still matches the shared globals, never all rows.
+        ids = [str(u) for u in universe_ids]
+        query["$or"] = [
+            {"universe_id": {"$in": ids}},
+            {"universe_id": None},
+            {"universe_id": {"$exists": False}},
+        ]
     if is_default is not None:
         query["is_default"] = is_default
 
@@ -186,6 +201,18 @@ def mongodb_update_tone_library(library_id: UUID, params: ToneLibraryUpdate) -> 
         Updated ToneLibraryResponse if found, None otherwise.
     """
     client = get_mongodb_client()
+
+    # Ownership gate: the existing doc's universe (and a re-home target)
+    # must belong to the acting owner; a global row stays shared (HTTP
+    # admin-gates global writes). A missing doc falls through to the
+    # tool's own not-found path below. The pre-load only runs when an
+    # owner is bound, so the no-owner path keeps its original call shape.
+    if acting_owner() is not None:
+        existing = client["tone_libraries"].find_one({"library_id": str(library_id)})
+        if existing is not None and existing.get("universe_id"):
+            assert_universe_write(existing["universe_id"], resource="tone_library")
+    if params.universe_id is not None:
+        assert_universe_write(params.universe_id, resource="tone_library")
 
     update_doc: dict[str, Any] = {"updated_at": datetime.now(UTC).isoformat()}
     if params.name:
@@ -234,6 +261,8 @@ def mongodb_delete_tone_library(library_id: UUID) -> bool:
     existing = client["tone_libraries"].find_one({"library_id": str(library_id)})
     if not existing:
         return False
+    if existing.get("universe_id"):
+        assert_universe_write(existing["universe_id"], resource="tone_library")
 
     if existing.get("is_default"):
         raise ValueError("Cannot delete default ToneLibrary")

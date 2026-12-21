@@ -10,12 +10,14 @@ Gated behind ``RUN_INTEGRATION=1`` (see ``pytest.ini`` / root ``conftest.py``).
 
 from __future__ import annotations
 
+import contextlib
 from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
 
 from monitor_ui.main import app
+
 
 pytestmark = [pytest.mark.integration, pytest.mark.e2e]
 
@@ -55,10 +57,8 @@ def universe_id():
     yield str(universe.id)
 
     # Cascade delete the multiverse (removes universe + entities).
-    try:
+    with contextlib.suppress(Exception):  # teardown best-effort
         neo4j_delete_multiverse(mv.id)
-    except Exception:
-        pass
 
 
 def test_entity_crud_roundtrip(universe_id):

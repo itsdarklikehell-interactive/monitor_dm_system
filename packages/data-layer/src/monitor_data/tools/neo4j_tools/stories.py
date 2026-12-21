@@ -216,8 +216,9 @@ def neo4j_update_story(story_id: UUID, params: StoryUpdate) -> StoryResponse:
         valid_transitions = {
             StoryStatus.PLANNED: [StoryStatus.ACTIVE, StoryStatus.ABANDONED],
             StoryStatus.ACTIVE: [StoryStatus.COMPLETED, StoryStatus.ABANDONED],
-            StoryStatus.COMPLETED: [],  # No transitions from completed
-            StoryStatus.ABANDONED: [],  # No transitions from abandoned
+            StoryStatus.COMPLETED: [StoryStatus.ARCHIVED],
+            StoryStatus.ABANDONED: [StoryStatus.ARCHIVED],
+            StoryStatus.ARCHIVED: [],
         }
 
         if new_status != current_status:
@@ -271,6 +272,24 @@ def neo4j_update_story(story_id: UUID, params: StoryUpdate) -> StoryResponse:
     return story_data
 
 
+def neo4j_update_story_status(
+    story_id: UUID,
+    status: str,
+    completed_at: str | None = None,
+) -> StoryResponse:
+    """
+    Update a Story node's status (and optional completed_at timestamp) in Neo4j.
+
+    Authority: CanonKeeper, StoryLoop
+    Use Case: DL-4, ST-4
+    """
+    story_status = StoryStatus(status)
+    return neo4j_update_story(
+        story_id=story_id,
+        params=StoryUpdate(status=story_status),
+    )
+
+
 def neo4j_list_stories(params: StoryFilter) -> StoryListResponse:
     """
     List stories with filtering, sorting, and pagination.
@@ -293,6 +312,10 @@ def neo4j_list_stories(params: StoryFilter) -> StoryListResponse:
     if params.universe_id is not None:
         where_clauses.append("s.universe_id = $universe_id")
         query_params["universe_id"] = str(params.universe_id)
+
+    if params.universe_ids is not None:
+        where_clauses.append("s.universe_id IN $universe_ids")
+        query_params["universe_ids"] = [str(u) for u in params.universe_ids]
 
     if params.story_type is not None:
         where_clauses.append("s.story_type = $story_type")
@@ -415,6 +438,7 @@ def neo4j_create_plot_thread(params: PlotThreadCreate) -> PlotThreadResponse:
         payoff_status: $payoff_status,
         player_interest_level: $player_interest_level,
         gm_importance: $gm_importance,
+        gm_notes: $gm_notes,
         created_at: datetime($created_at),
         updated_at: datetime($updated_at),
         resolved_at: $resolved_at
@@ -435,6 +459,7 @@ def neo4j_create_plot_thread(params: PlotThreadCreate) -> PlotThreadResponse:
         "payoff_status": params.payoff_status.value,
         "player_interest_level": params.player_interest_level,
         "gm_importance": params.gm_importance,
+        "gm_notes": params.gm_notes,
         "created_at": now.isoformat(),
         "updated_at": now.isoformat(),
         "resolved_at": None,
@@ -573,13 +598,14 @@ def neo4j_get_plot_thread(id: UUID) -> PlotThreadResponse | None:
         payoff_status=t["payoff_status"],
         player_interest_level=t["player_interest_level"],
         gm_importance=t["gm_importance"],
+        gm_notes=t.get("gm_notes", ""),
         scene_ids=scene_ids,
         entity_ids=entity_ids,
         foreshadowing_events=foreshadowing_events,
         revelation_events=revelation_events,
-        created_at=t["created_at"],
-        updated_at=t["updated_at"],
-        resolved_at=t.get("resolved_at"),
+        created_at=_to_native_datetime(t["created_at"]),
+        updated_at=_to_native_datetime(t["updated_at"]),
+        resolved_at=_to_native_datetime(t.get("resolved_at")),
     )
 
 
@@ -675,6 +701,10 @@ def neo4j_update_plot_thread(id: UUID, params: PlotThreadUpdate) -> PlotThreadRe
     if params.gm_importance is not None:
         update_parts.append("t.gm_importance = $gm_importance")
         query_params["gm_importance"] = params.gm_importance
+
+    if params.gm_notes is not None:
+        update_parts.append("t.gm_notes = $gm_notes")
+        query_params["gm_notes"] = params.gm_notes
 
     # Update node properties
     update_query = f"""
@@ -859,6 +889,7 @@ def neo4j_list_plot_threads(params: PlotThreadFilter) -> PlotThreadListResponse:
                 payoff_status=t["payoff_status"],
                 player_interest_level=t["player_interest_level"],
                 gm_importance=t["gm_importance"],
+                gm_notes=t.get("gm_notes", ""),
                 scene_ids=scene_ids,
                 entity_ids=entity_ids,
                 foreshadowing_events=foreshadowing_events,

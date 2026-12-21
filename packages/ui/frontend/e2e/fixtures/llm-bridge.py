@@ -54,6 +54,7 @@ Env vars (all optional, all default to InstructedSpec's defaults):
     MONITOR_PLAYTEST_MAX_TOKENS  — default 220
     MONITOR_PLAYTEST_TIMEOUT_S   — per-turn wall-clock, default 60
 """
+
 from __future__ import annotations
 
 import json
@@ -66,7 +67,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "packages" / "agents" / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "packages" / "data-layer" / "src"))
 
-from monitor_agents.players import (  # noqa: E402  (sys.path tweak above)
+from monitor_agents.players import (
     InstructablePlayer,
     InstructedSpec,
     PlayerContext,

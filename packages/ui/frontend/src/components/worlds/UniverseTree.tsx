@@ -24,7 +24,10 @@ import {
   Trash2,
   Users,
   X,
+  Store,
 } from "lucide-react";
+import { DeleteWorldDialog } from "@/components/worlds/DeleteWorldDialog";
+import { PublishDialog } from "@/components/marketplace/PublishDialog";
 import { ApiError, storiesApi, universesApi } from "@/lib/api";
 import type {
   Multiverse,
@@ -36,6 +39,7 @@ import type {
 } from "@/lib/types";
 import { cn, formatRelativeTime, truncate } from "@/lib/utils";
 import { errorMessage } from "@/lib/errors";
+import { ArcRecapSection } from "@/components/ArcRecapSection";
 import { repairWorldSelection, useOptionalWorldContext } from "@/lib/world-context";
 
 /** Template visibility filter for universe rows (F3-3 phase 6). */
@@ -440,9 +444,17 @@ function UniverseEditForm({ universe, onClose }: { universe: Universe; onClose: 
 // Detail panels
 // ─────────────────────────────────────────────────────────────
 
-function UniverseDetail({ universe, onDelete }: { universe: Universe; onDelete?: (id: string) => void }) {
+function UniverseDetail({
+  universe,
+  onDelete,
+}: {
+  universe: Universe;
+  onDelete?: (id: string) => Promise<unknown>;
+}) {
   const qc = useQueryClient();
+  const [deleting, setDeleting] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [publishing, setPublishing] = useState(false);
   // Re-fetch for live counts (tree rows may hold a stale list entry)
   const { data: fresh } = useQuery({
     queryKey: ["universe", universe.id],
@@ -483,6 +495,14 @@ function UniverseDetail({ universe, onDelete }: { universe: Universe; onDelete?:
           </div>
         </div>
         <button
+          onClick={() => setPublishing(true)}
+          aria-label="Publish universe to the marketplace"
+          title="Publish to the marketplace"
+          className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] transition-all flex-shrink-0 text-slate-500 hover:text-cyan-300 hover:bg-white/5"
+        >
+          <Store className="w-3.5 h-3.5" /> Publish
+        </button>
+        <button
           onClick={() => setEditing((v) => !v)}
           aria-label="Edit universe"
           title="Edit universe"
@@ -495,6 +515,15 @@ function UniverseDetail({ universe, onDelete }: { universe: Universe; onDelete?:
         </button>
       </div>
 
+      {publishing && (
+        <PublishDialog
+          kind="world"
+          sourceId={u.id}
+          defaultTitle={u.name}
+          defaultSummary={u.description ?? ""}
+          onClose={() => setPublishing(false)}
+        />
+      )}
       {editing ? (
         <UniverseEditForm universe={u} onClose={() => setEditing(false)} />
       ) : (
@@ -590,17 +619,16 @@ function UniverseDetail({ universe, onDelete }: { universe: Universe; onDelete?:
         <p className="text-[10px] text-slate-700 font-mono break-all">{u.id}</p>
         {onDelete && (
           <button
-            onClick={() => {
-              if (window.confirm(`Delete universe “${u.name}” and all its canon? This cannot be undone.`)) {
-                onDelete(u.id);
-              }
-            }}
+            onClick={() => setDeleting(true)}
             className="btn-danger text-xs py-1 px-2.5 flex-shrink-0 ml-3"
           >
             Delete
           </button>
         )}
       </div>
+      {deleting && onDelete && (
+        <DeleteWorldDialog universe={u} onDelete={onDelete} onClose={() => setDeleting(false)} />
+      )}
     </div>
   );
 }
@@ -696,6 +724,9 @@ function StoryDetail({
           </div>
         )}
       </div>
+
+      {/* CF-12 — campaign-level (story-arc) recap */}
+      <ArcRecapSection storyId={story.id} />
 
       {/* Scene timeline */}
       <div className="space-y-2">
@@ -811,11 +842,17 @@ export function UniverseTree({
 }: {
   multiverses: Multiverse[];
   requestedUniverseId?: string | null;
-  onDeleteUniverse?: (id: string) => void;
+  onDeleteUniverse?: (id: string) => Promise<unknown>;
 }) {
   const qc = useQueryClient();
   const world = useOptionalWorldContext();
   const [openMultiverses, setOpenMultiverses] = useState<Set<string>>(new Set());
+  const deleteUniverse =
+    onDeleteUniverse &&
+    (async (id: string) => {
+      await onDeleteUniverse(id);
+      setSelection(null);
+    });
   const [selection, setSelection] = useState<TreeSelection | null>(null);
   const [visibility, setVisibility] = useState<UniverseVisibility>("all");
   const [editingMvId, setEditingMvId] = useState<string | null>(null);
@@ -995,7 +1032,7 @@ export function UniverseTree({
                 </p>
               </div>
             ) : selection.kind === "universe" ? (
-              <UniverseDetail universe={selection.universe} onDelete={onDeleteUniverse} />
+              <UniverseDetail universe={selection.universe} onDelete={deleteUniverse} />
             ) : selection.kind === "story" ? (
               <StoryDetail
                 story={selection.story}

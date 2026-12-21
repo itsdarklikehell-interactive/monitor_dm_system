@@ -93,6 +93,12 @@ class _GMReActSignature(dspy.Signature):  # type: ignore[misc]
     Tools are available — call them when uncertain rather than guessing.
     Once you have enough information, call ``finish`` and produce the
     final verdict.
+
+    Agency rule (never violate): characters marked [PLAYER-CONTROLLED] in
+    the cast belong to the user. Never decide or write their actions,
+    speech, thoughts, or feelings — not even for a non-speaking one. The
+    user alone decides those. GM-controlled characters are yours to play,
+    but only from what they could know.
     """
 
     # ── Inputs (caller-supplied) ──
@@ -104,6 +110,16 @@ class _GMReActSignature(dspy.Signature):  # type: ignore[misc]
     established_facts: str = dspy.InputField(desc="Newline-separated established facts from earlier turns (last 20).")
     scene_entities: str = dspy.InputField(desc="Newline-separated scene entities: ``- <name> (<type>)``.")
     recent_turns: str = dspy.InputField(desc="Newline-separated recent turns: ``- <speaker>: <text>`` (last 3).")
+    cast_context: str = dspy.InputField(
+        desc=(
+            "CAST — who is who in this scene, and the agency rule. "
+            "[PLAYER-CONTROLLED] characters belong to the user: NEVER decide or "
+            "write their actions, speech, thoughts, or feelings — not even for one "
+            "who is not the current speaker. [GM-CONTROLLED] characters are yours "
+            "to play, but only from what they could know. Empty when no cast is "
+            "available (legacy sessions)."
+        )
+    )
 
     # ── Upstream-routed (resolver-injected) ──
     upstream_action_context: str = dspy.InputField(
@@ -127,7 +143,14 @@ class _GMReActSignature(dspy.Signature):  # type: ignore[misc]
     )
 
     # ── Outputs ──
-    intent_type: str = dspy.OutputField(desc="meta / ooc / query / dialogue / action. Choose one.")
+    intent_type: str = dspy.OutputField(
+        desc=(
+            "meta / ooc / query / dialogue / action / lookup. Choose one. "
+            "query is a yes/no question about the world; lookup asks for an explanation of "
+            "the setting or rules. A question that attempts something or speaks to a "
+            "character is action or dialogue."
+        )
+    )
     action_type: str = dspy.OutputField(
         desc=(
             "none / dialogue / combat / stealth / exploration / movement. Always 'none' when intent is meta/ooc/query."
@@ -182,6 +205,9 @@ class _GMReActSignature(dspy.Signature):  # type: ignore[misc]
             "First draft of the GM's narrative for this turn. The Narrator "
             "downstream will refine this for voice / pacing. Keep it short "
             "(2-4 paragraphs) and reactive to the player's specific action. "
+            "Never write actions, speech, thoughts, or feelings for a "
+            "[PLAYER-CONTROLLED] character other than through what the user "
+            "stated — the user alone decides those. "
             "Markup: wrap physical actions/narration beats in *single "
             "asterisks* (e.g. *the door creaks open*). Leave spoken dialogue "
             "and normal prose unmarked -- plain text is the default. If you "
@@ -539,6 +565,19 @@ class GMAgent(BaseAgent):
                         block_parts.append("Veils: " + "; ".join(veils))
                     agreements_block = "\n".join(block_parts)
 
+        # Phase 4 (Task 1/2): the cast block — who is who + the agency rule —
+        # is an explicit GM input, carried on the scene state and passed
+        # down as ``scene_context["cast"]``.
+        cast_block = ""
+        raw_cast = scene_context.get("cast") if isinstance(scene_context, dict) else None
+        if raw_cast:
+            try:
+                from monitor_agents.cast import Cast
+
+                cast_block = Cast.model_validate(raw_cast).to_prompt_block()
+            except Exception:  # noqa: BLE001  # reason: a malformed cast degrades to no cast block (in decide)
+                log.debug("gm_agent: scene_context cast unparseable", exc_info=True)
+
         # Install the loop-bridge so async tools can resolve.
         set_loop_bridge(build_loop_bridge_from_running_loop())
 
@@ -564,6 +603,7 @@ class GMAgent(BaseAgent):
                         established_facts="\n".join(f"- {f}" for f in established) or "(none yet)",
                         scene_entities=entities_text or "(none)",
                         recent_turns=recent_turns_text or "(none)",
+                        cast_context=cast_block,
                         upstream_action_context=upstream_action_json,
                         upstream_pending_roll=upstream_pending_json,
                         table_agreements=agreements_block,
@@ -584,7 +624,7 @@ class GMAgent(BaseAgent):
                     tool_failures=len(verdict.tool_failures),
                 )
                 return verdict
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _predict)
                 log.warning(
                     "gm_agent.react.failed",
                     scene_id=str(scene_id),
@@ -608,7 +648,7 @@ class GMAgent(BaseAgent):
                     established_facts=established,
                     upstream_action_context=upstream_action_context,
                 )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _predict)
             log.error("gm_agent.decide.failed", scene_id=str(scene_id), error=str(exc))
             await RoleplayErrorRecorder.record(
                 source=RoleplayErrorSource.GM_AGENT,
@@ -647,7 +687,7 @@ class GMAgent(BaseAgent):
                 roll_mode=roll_mode,
             )
             return gmverdict_from_awareness(awareness, upstream_action_context=upstream_action_context)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _fallback_via_seed)
             log.error("gm_agent.fallback.failed", error=str(exc))
             await RoleplayErrorRecorder.record(
                 source=RoleplayErrorSource.GM_AGENT,

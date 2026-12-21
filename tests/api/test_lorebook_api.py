@@ -16,9 +16,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-_backend_src = (
-    Path(__file__).resolve().parents[2] / "packages" / "ui" / "backend" / "src"
-)
+_backend_src = Path(__file__).resolve().parents[2] / "packages" / "ui" / "backend" / "src"
 sys.path.insert(0, str(_backend_src))
 
 
@@ -57,7 +55,7 @@ def patched_lorebook_client(monkeypatch) -> Generator[TestClient, None, None]:
     monkeypatch.setattr(
         lb_router,
         "mongodb_get_lorebook_entries",
-        lambda character_id, sort_by, ascending: [_make_entry()],
+        lambda character_id, sort_by, ascending, include_inactive=False: [_make_entry()],
     )
     monkeypatch.setattr(
         lb_router,

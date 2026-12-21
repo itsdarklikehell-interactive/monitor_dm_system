@@ -32,7 +32,6 @@ dependencies = [
     "motor>=3.3",            # REPLACES pymongo — async MongoDB driver
     "qdrant-client>=1.7",    # AsyncQdrantClient built-in
     "aiobotocore>=2.7",      # REPLACES minio SDK for async S3/MinIO
-    "opensearch-py>=2.4",    # AsyncOpenSearch built-in
     # MCP and API
     "mcp[cli]>=1.2.0",
     "anthropic>=0.39",
@@ -52,6 +51,9 @@ dependencies = [
     "httpx>=0.27",             # async URI fetching in Indexer agent
     # Reliability
     "tenacity>=8.2",           # retry logic for DB ops
+    # Authentication (multi-tenancy)
+    "argon2-cffi>=24",        # Argon2id password hashing for user accounts
+    "cryptography>=42",       # Fernet encryption for llm_providers.api_key at rest
     # Relational DB (app config, settings, LLM providers)
     "asyncpg>=0.29",           # async PostgreSQL driver
     # Runtime cache / pub-sub
@@ -87,3 +89,9 @@ target-version = "py311"
 [tool.mypy]
 python_version = "3.11"
 strict = true
+
+[tool.ruff.lint]
+# Keep in sync with the root pyproject.toml — ruff resolves lint config from the
+# nearest pyproject.toml, so each workspace package needs the anti-reward-hacking
+# rule set (blind except / silent except-pass / except-continue).
+extend-select = ["BLE001", "S110", "S112", "E722"]

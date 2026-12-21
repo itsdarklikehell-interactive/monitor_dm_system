@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import structlog
+
 import json
 from typing import Any
 from uuid import UUID
 
 from monitor_data.db.mongodb import get_mongodb_client
 from monitor_data.db.neo4j import get_neo4j_client
+
+log = structlog.get_logger()
 
 
 def mongodb_get_character(character_id: UUID | str) -> dict[str, Any] | None:
@@ -46,14 +50,16 @@ def mongodb_resolve_character(character_id: str) -> dict[str, Any]:
                 "skills": {},
                 "resources": {},
             }
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in mongodb_resolve_character)
+        log.debug("character document parse failed", exc_info=True)
 
-    # 2. Check Neo4j entities
+    # 2. Check Neo4j entities. Entity nodes store their key as ``id``
+    #    (see neo4j_tools.entities.neo4j_get_entity); matching on
+    #    ``entity_id`` here never hit and silently hid every world NPC/PC.
     try:
         neo = get_neo4j_client()
         rows = neo.execute_read(
-            "MATCH (e:Entity {entity_id: $id}) RETURN e",
+            "MATCH (e:Entity {id: $id}) RETURN e",
             {"id": str(character_id)},
         )
         if rows:
@@ -62,7 +68,10 @@ def mongodb_resolve_character(character_id: str) -> dict[str, Any]:
             if isinstance(props, str):
                 try:
                     props = json.loads(props)
-                except Exception:
+                except (
+                    ValueError,
+                    TypeError,
+                ):  # narrowed: JSON/base64/enum failures; RecursionError/MemoryError now propagate
                     props = {}
 
             eid = e.get("entity_id") or e.get("id") or character_id
@@ -79,7 +88,7 @@ def mongodb_resolve_character(character_id: str) -> dict[str, Any]:
                 "skills": dict(props.get("skills", {})),
                 "resources": dict(props.get("resources", {})),
             }
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in mongodb_resolve_character)
+        log.debug("character document parse failed", exc_info=True)
 
     raise ValueError(f"Character {character_id} not found in MongoDB or Neo4j")

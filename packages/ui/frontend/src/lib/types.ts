@@ -34,6 +34,8 @@ export interface Session {
   // P1.4 — persisted wrap-up artifacts (null until "Wrap up session" runs).
   recap_text?: string | null;
   wrapped_up_at?: string | null;
+  // P3.3 — GM archive flag for gm_assistant recordings.
+  archived?: boolean;
 }
 
 export interface PlaytestBenchmark {
@@ -76,6 +78,53 @@ export interface Message {
   metadata: Record<string, unknown>;
   chat_mode?: "ic" | "ooc";
   character_id?: string | null;
+  // G03 (CF-1 amendment) — mid-session strike/edit of logged entries.
+  struck?: boolean;
+  struck_at?: string | null;
+  edited_at?: string | null;
+}
+
+/**
+ * Result of POST /chat/{id}/rewind (UX-6 turn controls): how many messages
+ * the last exchange removed, and the removed player message's text — the
+ * string edit/regenerate re-fill the composer with.
+ */
+export interface RewindResult {
+  removed: number;
+  last_player_text: string | null;
+}
+
+/** One logged (or struck) recorder entry as the G03 correction routes see it. */
+export interface SessionLogEntryInfo {
+  id: string;
+  session_id: string;
+  role: string;
+  content: string;
+  timestamp: string;
+  struck: boolean;
+  struck_at: string | null;
+  struck_reason: string | null;
+  edited_at: string | null;
+}
+
+export interface SessionLogEntryPatchResponse {
+  entry: SessionLogEntryInfo;
+  insight: CaptureInsight | null;
+  insight_skipped: boolean;
+  proposal_ids: string[];
+  proposal_errors: string[];
+}
+
+export interface SessionLogEntryStrikeResponse {
+  entry: SessionLogEntryInfo;
+  retracted_proposal_ids: string[];
+  retract_errors: string[];
+}
+
+export interface SessionLogEntryRestoreResponse {
+  entry: SessionLogEntryInfo;
+  restored_proposal_ids: string[];
+  restore_errors: string[];
 }
 
 export interface ChatSessionState {
@@ -180,6 +229,30 @@ export interface IngestJobFailedSection {
   reason: string;
 }
 
+export interface IngestJobDecomposition {
+  sentences_total: number;
+  sentences_done: number;
+  sentences_quarantined: number;
+  claims_kept: number;
+  claims_held_back: number;
+  claims_for_review?: number;
+  pause_reason: string | null;
+}
+
+/** A claim book review couldn't settle, waiting for a person (I-17). */
+export interface HeldClaim {
+  claim_id: string;
+  kind: string;
+  statement: string;
+  original_statement: string;
+  name: string | null;
+  reason: string;
+  page: number;
+  sources: { id: string; text: string; page: number }[];
+  conflicts: { claim_id: string; statement: string }[];
+  decision: { claim_id: string; accepted: boolean; statement: string; decided_at: string } | null;
+}
+
 export interface IngestJob {
   id: string;
   universe_id?: string;
@@ -204,6 +277,7 @@ export interface IngestJob {
   retried_batches?: number;
   total_attempts?: number;
   failed_sections?: IngestJobFailedSection[];
+  decomposition?: IngestJobDecomposition | null;
   current_provider?: string | null;
   current_model?: string | null;
   last_error?: IngestJobLastError | null;
@@ -307,7 +381,13 @@ export interface LLMConnection {
   status: "connected" | "error" | "unconfigured";
   latency_ms: number | null;
   is_default: boolean;
-  role: "light" | "standard" | "heavy" | "embedding" | "image";
+  role: "light" | "standard" | "heavy" | "embedding" | "image" | "transcription";
+  /** Chat models: the embedding provider registered for this model; null = the default one. */
+  embedding_provider_id?: string | null;
+  /** Embedding models: measured vector length. */
+  embedding_dimension?: number | null;
+  /** Default chat models that are not in use: the "name (model)" answering instead. */
+  replaced_by?: string | null;
 }
 
 export interface NodeAssignment {
@@ -332,8 +412,7 @@ export type DBType =
   | "neo4j"
   | "mongodb"
   | "qdrant"
-  | "minio"
-  | "opensearch";
+  | "minio";
 
 export interface DatabaseStatus {
   name: string;
@@ -426,6 +505,9 @@ export interface RPGSystem {
   resources: ResourceInfo[];
   rules: RuleInfo[];
   is_builtin: boolean;
+  /** In the pool every user can read, put there by an admin. */
+  is_public: boolean;
+  is_mine: boolean;
   source_document_id: string | null;
   character_count: number;
   session_count: number;
@@ -455,6 +537,10 @@ export interface StandaloneCharacter {
   gm_notes: string;
   first_message: string;
   is_ooc_persona: boolean;
+  // G-6 — the portable-template fields. A persona carries the same voice and
+  // backstory the templates do, so one editor serves both.
+  voice?: string;
+  backstory_beats?: string[];
   entity_id: string | null;
   // Character Versions: per-universe incarnations. Always present (defaults
   // to [] for legacy docs); see character_storage.add_version.
@@ -463,6 +549,45 @@ export interface StandaloneCharacter {
   memory_count: number;
   created_at: string;
   updated_at: string;
+}
+
+/**
+ * A portable character template (G-6 / P&F §6).
+ *
+ * Deliberately carries no stats, skills or world binding: a template says who
+ * a character *is*; the world they play in supplies the mechanics.
+ */
+export interface CharacterTemplate {
+  template_id: string;
+  name: string;
+  concept: string;
+  personality: string;
+  backstory_beats: string[];
+  voice: string;
+  portrait_url: string | null;
+  first_message: string;
+  gm_notes: string;
+  usage_count: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface CharacterTemplateCreate {
+  name: string;
+  concept?: string;
+  personality?: string;
+  backstory_beats?: string[];
+  voice?: string;
+  portrait_url?: string | null;
+  first_message?: string;
+  gm_notes?: string;
+}
+
+export interface CharacterTemplateListResponse {
+  templates: CharacterTemplate[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface PaginatedNPCs {
@@ -685,6 +810,20 @@ export interface ProposalItem {
   /** Extraction subtype + lineage (by-ingest surface, F1-4). */
   proposal_type?: string | null;
   source?: string | null;
+  /** CF-8 review disposition. Deferred proposals remain pending. */
+  deferred?: boolean;
+  defer_reason?: string | null;
+  edit_reason?: string | null;
+  decision_metadata?: {
+    decided_by: string;
+    decided_at: string;
+    reason: string;
+  } | null;
+  /** G-9 Phase 2 — advisory review flag set by CanonKeeper's transition rules. */
+  needs_review?: boolean;
+  review_reason?: string | null;
+  review_source?: string | null;
+  review_flags?: Array<{ kind: string; explanation?: string }>;
 }
 
 // ─── CanonKeeper Review (CF-8) ────────────────────────────────
@@ -692,7 +831,11 @@ export interface ProposalItem {
 export interface SceneReview {
   /** Null for the story-level lane: proposals with no scene attribution. */
   scene_id: string | null;
+  summary?: string | null;
+  participants?: string[];
+  locations?: string[];
   pending: ProposalItem[];
+  deferred?: ProposalItem[];
   accepted: ProposalItem[];
   rejected: ProposalItem[];
   by_change_type: Record<string, number>;
@@ -702,6 +845,7 @@ export interface CanonQueue {
   story_id: string;
   scenes: SceneReview[];
   total_pending: number;
+  total_deferred?: number;
 }
 
 /** Per-ingestion-job review payload (F1-4 by-ingest scope). */
@@ -752,6 +896,8 @@ export interface VerdictByFilterRequest {
   source?: string | null;
   status?: string | null;
   change_type?: string | null;
+  /** G-9 Phase 2 — restrict the bulk set to flagged / unflagged proposals. */
+  needs_review?: boolean | null;
   confidence_min?: number | null;
   confidence_max?: number | null;
   created_after?: string | null;
@@ -1200,6 +1346,21 @@ export interface SceneTurn {
   timestamp?: string | null;
 }
 
+// CF-12 — campaign-level (story-arc) recap, persisted per story.
+export type ArcRecapDetail = "short" | "standard" | "detailed";
+
+export interface ArcRecap {
+  story_id: string;
+  universe_id: string | null;
+  recap: string;
+  detail: ArcRecapDetail;
+  scene_count: number;
+  scenes_watermark: string;
+  last_scene_id: string | null;
+  generated_at: string;
+  persisted: boolean;
+}
+
 export interface StoryThread {
   id?: string | null;
   title: string;
@@ -1207,6 +1368,7 @@ export interface StoryThread {
   status: string;
   urgency?: string | null;
   priority?: string | null;
+  gm_notes?: string;
   source: "graph" | "checkpoint";
 }
 
@@ -1299,12 +1461,15 @@ export interface LorebookIngestRequest {
 // ─── GM Assistant Types (CF-4, CF-5, CF-6, CF-7) ─────────────
 
 export interface PlotHook {
+  hook_id?: string;
   thread_id?: string;
   title: string;
   description: string;
   urgency: "low" | "medium" | "high" | "critical";
   suggested_scene_type: string;
   connected_entities: string[];
+  potential_outcomes?: string[];
+  connected_threads?: string[];
 }
 
 export interface Contradiction {
@@ -1313,6 +1478,11 @@ export interface Contradiction {
   severity: "low" | "medium" | "high";
   explanation: string;
   suggestion: string;
+  conflict_type?: string;
+  scope?: string;
+  fact_a_id?: string | null;
+  fact_b_id?: string | null;
+  suggested_resolutions?: string[];
 }
 
 export interface CaptureInsight {
@@ -1320,6 +1490,29 @@ export interface CaptureInsight {
   locations: string[];
   candidate_facts: string[];
   advances_thread: string;
+  /** Pending CF-8 proposal IDs created from this entry's candidate facts. */
+  proposal_ids?: string[];
+  proposal_errors?: string[];
+}
+
+export interface PrepItem {
+  item_id: string;
+  category: string;
+  description: string;
+  status: "pending" | "ready" | "skipped";
+  generated_content?: string | null;
+}
+
+// CF-13 (G06) — how fair the proposed encounter is for this party.
+// Carries its own working, so the GM can see the arithmetic.
+export interface EncounterDifficulty {
+  label: string;
+  rationale: string;
+  threat: number;
+  party_budget: number;
+  ratio: number | null;
+  basis: string;
+  details: Record<string, unknown>;
 }
 
 export interface SessionPrep {
@@ -1328,6 +1521,8 @@ export interface SessionPrep {
   hooks: PlotHook[];
   npc_reminders: string[];
   world_state_changes: string[];
+  checklist?: PrepItem[];
+  encounter_difficulty?: EncounterDifficulty | null;
 }
 
 // P1.3 — guided end-of-session wrap-up digest (gm_assistant recordings).
@@ -1351,10 +1546,57 @@ export interface WrapUpDigest {
 export interface Handout {
   title: string;
   content: string;
-  handout_type: "letter" | "map_note" | "prophecy" | "journal_entry" | "notice" | "rumor";
+  handout_type: "letter" | "map_note" | "prophecy" | "journal_entry" | "notice" | "rumor" | "campaign_summary";
   related_entities: string[];
   tone: "mysterious" | "urgent" | "warm" | "ominous" | "neutral";
   spoiler_level: "safe" | "partial" | "full";
+}
+
+// ─── Player-facing sharing (CF-14 / G07) ────────────────────
+
+export type ShareArtifactType = "recap" | "handout";
+export type ShareSpoilerLevel = "party" | "character";
+
+export interface ShareArtifactSummary {
+  id: string;
+  artifact_type: ShareArtifactType;
+  title: string;
+  spoiler_level: ShareSpoilerLevel;
+  updated_at: string;
+}
+
+export interface SharedArtifact extends ShareArtifactSummary {
+  story_id: string;
+  content: string;
+  scope_character_id: string | null;
+  published: boolean;
+  created_at: string;
+}
+
+export interface ShareCharacter {
+  id: string;
+  name: string;
+}
+
+export interface PlayerShareView {
+  story_id: string;
+  character_id: string | null;
+  artifacts: ShareArtifactSummary[];
+  characters: ShareCharacter[];
+}
+
+export interface ShareLink {
+  story_id: string;
+  token: string;
+  share_path: string;
+  revoked: boolean;
+}
+
+export interface SharePublishResult {
+  artifact_id: string;
+  token: string;
+  share_path: string;
+  published: boolean;
 }
 
 // ─── Entity Template Types (M-31, CF-2) ─────────────────────
@@ -1921,4 +2163,54 @@ export interface VisualIdentityUpdate {
   source?: VisualIdentitySource | null;
   approved_reference_asset_ids?: string[] | null;
   status?: VisualIdentityStatus | null;
+}
+
+// ─── Marketplace (MP-10 / MP-11) ─────────────────────────────
+
+export type ListingKind = "world" | "character" | "character_template";
+export type ListingStatus = "published" | "unlisted" | "removed";
+
+export interface MarketplaceListing {
+  listing_id: string;
+  kind: ListingKind;
+  title: string;
+  summary: string;
+  tags: string[];
+  status: ListingStatus;
+  publisher_name: string;
+  contains_ingested: boolean;
+  import_count: number;
+  created_at: string | null;
+  updated_at: string | null;
+  is_mine: boolean;
+  /** World listings only: entities, facts, axioms, relationships. */
+  counts: Record<string, number> | null;
+}
+
+export interface MarketplaceListingDetail extends MarketplaceListing {
+  payload: Record<string, unknown>;
+}
+
+export interface MarketplaceListingPage {
+  listings: MarketplaceListing[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface MarketplacePublishRequest {
+  kind: ListingKind;
+  source: string;
+  title?: string;
+  summary?: string;
+  tags?: string[];
+  attest?: boolean;
+}
+
+export interface MarketplaceImportResult {
+  kind: ListingKind;
+  created_id: string;
+  name: string;
+  counts: Record<string, number> | null;
+  error_count: number;
 }

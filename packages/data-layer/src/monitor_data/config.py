@@ -20,10 +20,20 @@ Usage:
     )
 """
 
+import os
 from functools import lru_cache
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def dotenv_disabled() -> bool:
+    """True when MONITOR_SKIP_DOTENV is set: no .env / .env.tokens file is read.
+
+    The repo-root conftest sets it so a developer's local .env (for example
+    MONITOR_AUTH_DISABLED=true) cannot leak into unit tests.
+    """
+    return os.getenv("MONITOR_SKIP_DOTENV", "").strip().lower() in {"1", "true", "yes"}
 
 
 class Settings(BaseSettings):
@@ -42,7 +52,7 @@ class Settings(BaseSettings):
         # later file's values override the earlier. Tests set their own
         # values via conftest.setdefault() and never need .env.test loaded
         # implicitly.
-        env_file=".env",
+        env_file=None if dotenv_disabled() else ".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",  # Unknown env vars are silently ignored
@@ -96,13 +106,6 @@ class Settings(BaseSettings):
     minio_region: str = Field(default="us-east-1", alias="MINIO_REGION")
 
     # -------------------------------------------------------------------------
-    # OpenSearch
-    # -------------------------------------------------------------------------
-    opensearch_url: str = Field(default="http://localhost:9200", alias="OPENSEARCH_URL")
-    opensearch_user: str | None = Field(default=None, alias="OPENSEARCH_USER")
-    opensearch_password: str | None = Field(default=None, alias="OPENSEARCH_PASSWORD")
-
-    # -------------------------------------------------------------------------
     # Redis (optional runtime cache / pub-sub)
     # -------------------------------------------------------------------------
     redis_url: str | None = Field(default="redis://localhost:6379/0", alias="REDIS_URL")
@@ -116,18 +119,7 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------------------
     # Embeddings (LiteLLM — provider-agnostic)
     # -------------------------------------------------------------------------
-    embedding_model: str = Field(default="text-embedding-3-small", alias="EMBEDDING_MODEL")
-    embedding_provider: str = Field(default="ollama", alias="EMBEDDING_PROVIDER")
-    embedding_base_url: str | None = Field(
-        default=None,
-        alias="EMBEDDING_BASE_URL",
-        description="Override base URL for embedding requests (e.g. http://localhost:11434 for Ollama).",
-    )
-    embedding_dimension: int = Field(
-        default=1536,
-        alias="EMBEDDING_DIMENSION",
-        description="Vector dimension for the configured embedding model.",
-    )
+    # The embedding model is registered in ``llm_providers`` (role='embedding').
     openai_api_key: str | None = Field(default=None, alias="OPENAI_API_KEY")
     # Additional provider keys used by LiteLLM are picked up automatically
     # via the standard env var names that each provider documents.
@@ -155,9 +147,18 @@ class Settings(BaseSettings):
     postgres_user: str = Field(default="monitor", alias="POSTGRES_USER")
     postgres_password: str = Field(default="monitor-dev-postgres", alias="POSTGRES_PASSWORD")
     postgres_db: str = Field(default="monitor", alias="POSTGRES_DB")
+    # A full connection URL (e.g. the one `fly mpg attach` sets) wins over the
+    # POSTGRES_* fields above when present (SYS-5).
+    database_url: str | None = Field(default=None, alias="DATABASE_URL")
+    # asyncpg's prepared-statement cache breaks behind a transaction-mode
+    # PgBouncer (Fly Managed Postgres' pooled endpoint): set 0 there.
+    # None keeps asyncpg's default.
+    postgres_statement_cache_size: int | None = Field(default=None, alias="POSTGRES_STATEMENT_CACHE_SIZE", ge=0)
 
     @property
     def postgres_dsn(self) -> str:
+        if self.database_url and self.database_url.strip():
+            return self.database_url.strip()
         return (
             f"postgresql://{self.postgres_user}:{self.postgres_password}"
             f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
@@ -238,6 +239,81 @@ class Settings(BaseSettings):
         default=True,
         alias="IMAGE_SUGGESTIONS_ENABLED",
         description="Whether the scene loop may emit image suggestion chips.",
+    )
+
+    # -------------------------------------------------------------------------
+    # CanonKeeper contradiction depth (G-9)
+    # -------------------------------------------------------------------------
+    # Phase 1 ships the implication-level check but keeps it OFF by default
+    # while its false-positive rate is measured (scripts/eval_canonkeeper_depth.py).
+    # When enabled it only ever *flags* — implication conflicts are advisory and
+    # never reject a proposal (that needs Phase 3's measured evidence).
+    canonkeeper_implication_check_enabled: bool = Field(
+        default=False,
+        alias="CANONKEEPER_IMPLICATION_CHECK_ENABLED",
+        description=(
+            "Run the implication-level contradiction check alongside the direct "
+            "check. Flag-only: implication flags never reject a proposal."
+        ),
+    )
+    canonkeeper_implication_chunk_size: int = Field(
+        default=15,
+        ge=1,
+        le=100,
+        alias="CANONKEEPER_IMPLICATION_CHUNK_SIZE",
+        description="Candidate statements per implication-check LLM call.",
+    )
+    # G-9 Phase 3 — turn the deterministic transition-rule violations into
+    # outright rejections. Off by default: the rules are deterministic, but the
+    # tag vocabulary reaching them is game-system- and GM-driven, so the
+    # false-positive rate has to be measured before it can block anything.
+    canonkeeper_reject_transition_violations: bool = Field(
+        default=False,
+        alias="CANONKEEPER_REJECT_TRANSITION_VIOLATIONS",
+        description=(
+            "Reject proposals that violate the deterministic state-transition "
+            "rules. When off, violations are flagged for review instead."
+        ),
+    )
+    # G08 phase 2 — the *shape* of the contradiction check. The 2026-11-07
+    # measurement found 25% recall on the batched form; the per-class corpus
+    # (`monitor_agents.canonkeeper.recall_corpus`) measures the alternatives.
+    canonkeeper_per_candidate_checks: bool = Field(
+        default=True,
+        alias="CANONKEEPER_PER_CANDIDATE_CHECKS",
+        description=(
+            "Check one candidate statement per model call instead of a batch of fifteen. More calls, better recall."
+        ),
+    )
+    canonkeeper_focused_context: bool = Field(
+        default=False,
+        alias="CANONKEEPER_FOCUSED_CONTEXT",
+        description=(
+            "Narrow the canon context to the facts that bear on the candidate "
+            "statement instead of passing the whole canon. Measured on the "
+            "per-class corpus: it costs one status-antonym case, so it is "
+            "off by default (docs/testing/canonkeeper_recall_measurement_"
+            "2026-11-11.md)."
+        ),
+    )
+    # G08 phase 3/4 — the CF-8 soft block and the opt-in hard rejection.
+    # Both are per-owner; this is the fallback for owners who have not set
+    # a preference of their own.
+    canonkeeper_require_override_reason: bool = Field(
+        default=True,
+        alias="CANONKEEPER_REQUIRE_OVERRIDE_REASON",
+        description=(
+            "A proposal carrying a direct-contradiction flag cannot be accepted without an explicit override reason."
+        ),
+    )
+    canonkeeper_hard_rejection_default: bool = Field(
+        default=False,
+        alias="CANONKEEPER_HARD_REJECTION_DEFAULT",
+        description=(
+            "Default hard-rejection mode for owners who have not set one. "
+            "When on, a flagged proposal is refused with 409 instead of "
+            "being accepted with an override."
+        ),
     )
 
 

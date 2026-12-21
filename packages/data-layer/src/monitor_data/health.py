@@ -61,7 +61,7 @@ async def check_neo4j_connectivity() -> dict[str, Any]:
                 "status": HealthStatus.UNHEALTHY,
                 "message": "Neo4j connection failed",
             }
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in check_neo4j_connectivity)
         logger.error(f"Neo4j health check failed: {e}")
         return {
             "status": HealthStatus.UNHEALTHY,
@@ -95,7 +95,7 @@ async def check_mongodb_connectivity() -> dict[str, Any]:
                 "status": HealthStatus.UNHEALTHY,
                 "message": "MongoDB connection failed",
             }
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in check_mongodb_connectivity)
         logger.error(f"MongoDB health check failed: {e}")
         return {
             "status": HealthStatus.UNHEALTHY,
@@ -129,7 +129,7 @@ def check_qdrant_connectivity() -> dict[str, Any]:
                 "status": HealthStatus.UNHEALTHY,
                 "message": "Qdrant connection failed",
             }
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in check_qdrant_connectivity)
         logger.error(f"Qdrant health check failed: {e}")
         return {
             "status": HealthStatus.UNHEALTHY,
@@ -157,7 +157,7 @@ async def check_postgres_connectivity() -> dict[str, Any]:
             "status": HealthStatus.UNHEALTHY,
             "message": "PostgreSQL connection failed",
         }
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in check_postgres_connectivity)
         logger.error(f"PostgreSQL health check failed: {e}")
         return {
             "status": HealthStatus.UNHEALTHY,
@@ -185,7 +185,7 @@ async def check_minio_connectivity() -> dict[str, Any]:
             "status": HealthStatus.UNHEALTHY,
             "message": "MinIO connection failed",
         }
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in check_minio_connectivity)
         logger.error(f"MinIO health check failed: {e}")
         return {
             "status": HealthStatus.UNHEALTHY,
@@ -207,10 +207,8 @@ async def check_llm_providers() -> dict[str, Any]:
     """
     out_providers: dict[str, dict[str, Any]] = {}
     try:
-        from monitor_data.config import get_settings
         from monitor_data.db.postgres import PostgresClient
 
-        settings = get_settings()
         pg = PostgresClient()
         try:
             rows = await pg.providers_list()
@@ -234,7 +232,7 @@ async def check_llm_providers() -> dict[str, Any]:
             )
 
             checker = get_embedding_health_checker()
-            cached = checker.last_cached_status(force=False)
+            cached = checker.last_cached_status(force=False) if checker else None
             if cached is not None:
                 out_providers["_embedding_active"] = {
                     "status": "healthy" if cached.healthy else "unhealthy",
@@ -243,14 +241,15 @@ async def check_llm_providers() -> dict[str, Any]:
                     "detail": cached.detail,
                 }
             else:
+                default_embedding = next((r for r in rows if r.get("role") == "embedding"), {})
                 out_providers["_embedding_active"] = {
                     "status": "unknown",
-                    "model": settings.embedding_model,
+                    "model": default_embedding.get("model"),
                 }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in check_llm_providers)
             logger.warning("Embedding health cache unavailable: %s", exc)
             out_providers["_embedding_active"] = {"status": "unknown"}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in check_llm_providers)
         logger.warning("LLM provider health check failed: %s", exc)
         return {
             "status": HealthStatus.UNHEALTHY,
@@ -335,6 +334,6 @@ async def is_healthy() -> bool:
     try:
         status = await get_health_status()
         return bool(status["overall_status"] == HealthStatus.HEALTHY)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in is_healthy)
         logger.error(f"Health check failed: {e}")
         return False

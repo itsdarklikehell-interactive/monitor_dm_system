@@ -13,6 +13,8 @@ import uuid
 from collections import OrderedDict
 from typing import Any
 
+from monitor_data.usage import QuotaExceededError
+
 from .chat_support import (
     as_uuid,
     is_end_conversation_command,
@@ -38,7 +40,7 @@ try:
     from monitor_agents.loops.story_loop import StoryLoop
 
     _AGENTS_AVAILABLE = True
-except Exception:
+except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure
     SceneLoop = None  # type: ignore[assignment,misc]
     SceneOrchestrator = None  # type: ignore[assignment,misc]
     StoryLoop = None  # type: ignore[assignment,misc]
@@ -53,14 +55,14 @@ try:
     from monitor_agents.loops.world_building_loop import WorldBuildingLoop
 
     _WORLD_ARCHITECT_AVAILABLE = True
-except Exception:
+except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure (in strip_entity_tags)
     _WORLD_ARCHITECT_AVAILABLE = False
 
 try:
     from monitor_agents.loops.character_creation_loop import CharacterCreationLoop
 
     _CHAR_CREATION_AVAILABLE = True
-except Exception:
+except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure (in strip_entity_tags)
     _CHAR_CREATION_AVAILABLE = False
 
 try:
@@ -69,7 +71,7 @@ try:
     )
 
     _SESSION_ZERO_AVAILABLE = True
-except Exception:
+except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure (in strip_entity_tags)
     _SESSION_ZERO_AVAILABLE = False
 
 try:
@@ -79,7 +81,7 @@ try:
     )
 
     _CONVERSATION_AVAILABLE = True
-except Exception:
+except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure (in strip_entity_tags)
     ConversationLoop = None  # type: ignore[assignment,misc]
     ConversationMode = None  # type: ignore[assignment,misc]
     _CONVERSATION_AVAILABLE = False
@@ -88,7 +90,7 @@ try:
     from monitor_agents.recap.agent import RecapAgent
 
     _RECAP_AVAILABLE = True
-except Exception:
+except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure (in strip_entity_tags)
     RecapAgent = None  # type: ignore[assignment,misc]
     _RECAP_AVAILABLE = False
 
@@ -96,19 +98,19 @@ try:
     from monitor_data.tools.mongodb_tools import mongodb_get_gm_profile
 
     _BOOTSTRAP_AVAILABLE = True
-except Exception:
+except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure (in strip_entity_tags)
     _BOOTSTRAP_AVAILABLE = False
 
 try:
     _PROMPT_COLLECTIONS_AVAILABLE = True
-except Exception:
+except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure (in strip_entity_tags)
     _PROMPT_COLLECTIONS_AVAILABLE = False
 
 try:
     from .character_resolution import resolve_actor_character
 
     _CHARACTER_RESOLUTION_AVAILABLE = True
-except Exception:
+except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure (in strip_entity_tags)
     _CHARACTER_RESOLUTION_AVAILABLE = False
 
 try:
@@ -116,7 +118,7 @@ try:
     from monitor_data.schemas.scenes import SceneUpdate
 
     _DB_READERS_AVAILABLE = True
-except Exception:
+except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure (in strip_entity_tags)
     _DB_READERS_AVAILABLE = False
 
 
@@ -130,9 +132,6 @@ _CHAR_CREATION_LOOPS_MAX = 16
 _CHAR_CREATION_LOOPS: OrderedDict[str, CharacterCreationLoop | None] = OrderedDict()
 _SESSION_ZERO_LOOPS_MAX = 16
 _SESSION_ZERO_LOOPS: OrderedDict[str, SessionZeroLoop | None] = OrderedDict()
-
-# Cache for story states (Gap 4)
-_STORY_STATES: dict[str, dict[str, Any]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -166,10 +165,12 @@ def scene_loop_signature(
 
 
 def _build_story_state_dict(session: dict[str, Any], *, story_id: str) -> dict[str, Any] | None:
-    """Merge the session's own ``story_premise`` with whatever arc data the
-    last StoryLoop advancement cached (``_STORY_STATES``, Gap 4), so
-    ``SceneLoop`` -- and through it, the Narrator -- can see story-level
-    context on every turn.
+    """Build the story state the scene loop starts from.
+
+    The arc itself is not cached in this process: it lives in the story's
+    MongoDB checkpoint and is read on every turn by
+    ``scene_loop.load_context``. What the session owns -- the identifiers and
+    the player's stated premise -- is added here.
 
     Previously ``SceneLoop`` never received a ``story_state`` at all on
     either the web backend or the CLI (confirmed by reading both
@@ -183,9 +184,7 @@ def _build_story_state_dict(session: dict[str, Any], *, story_id: str) -> dict[s
     universe_id = session.get("universe_id") or session.get("world_id")
     if not story_id or not universe_id:
         return None
-    story_state = dict(_STORY_STATES.get(story_id) or {})
-    story_state.setdefault("story_id", story_id)
-    story_state.setdefault("universe_id", universe_id)
+    story_state: dict[str, Any] = {"story_id": story_id, "universe_id": universe_id}
     premise = session.get("story_premise")
     if premise:
         story_state["story_premise"] = premise
@@ -218,11 +217,61 @@ def get_scene_loop(
     chat_log: list[Any] | None = None,
 ) -> Any:
     signature = scene_loop_signature(session, scene_id=scene_id, story_id=story_id)
+
+    # Phase 4 (Tasks 1, 3): refresh the scene cast on EVERY call — cached
+    # loops included — so a mid-scene speaker switch is picked up on the next
+    # turn (``scene_loop_signature`` already keys on the actor, which also
+    # rebuilds the loop). The roster comes from the session's controlled ids,
+    # with persona links and names resolved through character_resolution, and
+    # travels on the scene state — not in a process-level registry, so a
+    # backend restart between two turns changes nothing.
+    cast: Any = None
+    try:
+        from monitor_agents.cast import build_cast
+
+        from .character_resolution import (
+            resolve_character_names,
+            resolve_controlled_personas,
+        )
+
+        speaker_id = as_uuid(session.get("speaker_character_id") or session.get("character_id"))
+        controlled_ids = [str(c) for c in (session.get("controlled_character_ids") or []) if c]
+        names = resolve_character_names(controlled_ids)
+        personas = resolve_controlled_personas(controlled_ids)
+        cast = build_cast(
+            controlled_ids=controlled_ids,
+            speaker_id=speaker_id,
+            actor_context=actor_context,
+            entity_context=[{"id": cid, "name": name, "entity_type": "character"} for cid, name in names.items()],
+            personas=personas,
+            scene_id=scene_id,
+        )
+    except Exception as exc:  # noqa: BLE001  # reason: recorded, loop falls back to the state-derived minimal cast (in get_scene_loop)
+        logger.warning("get_scene_loop: cast refresh failed: %s", exc, exc_info=True)
+        try:
+            event_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            event_loop = None
+        if event_loop is not None:
+            from monitor_agents.services.roleplay_error_recorder import RoleplayErrorRecorder
+            from monitor_data.schemas.roleplay_errors import RoleplayErrorCategory, RoleplayErrorSource
+
+            event_loop.create_task(
+                RoleplayErrorRecorder.record(
+                    source=RoleplayErrorSource.SCENE_LOOP,
+                    category=RoleplayErrorCategory.UNKNOWN,
+                    message=f"cast_refresh_failed: {exc}",
+                    fatal=False,
+                )
+            )
+
     cached = _SCENE_LOOPS.get(session_id)
     if cached and cached[0] == signature:
         _SCENE_LOOPS.move_to_end(session_id)
         if chat_log is not None:
             cached[1].chat_log = chat_log  # refresh volatile reference
+        if cast is not None:
+            cached[1].cast = cast  # the roster may have changed without the actor changing
         return cached[1]
 
     agreements_lines, agreements_veils = _session_agreements(session)
@@ -235,7 +284,7 @@ def get_scene_loop(
             profile = mongodb_get_gm_profile(uuid.UUID(gm_profile_id))
             if profile:
                 gm_profile_dict = profile.model_dump()
-        except Exception:
+        except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in get_scene_loop)
             logger.warning("Failed to load GM profile %s, falling back to tone", gm_profile_id)
 
     loop = SceneLoop(
@@ -266,6 +315,12 @@ def get_scene_loop(
         chat_log=chat_log,
         # Task 7: last scene's summary becomes the next scene's opening recap.
         opening_recap=str(session.get("last_scene_summary") or ""),
+        # Phase 4 (Task 1): the scene cast, refreshed from the session on
+        # every turn so the GM and the Narrator see the current roster.
+        cast=cast,
+        # Multi-tenancy: the session's acting owner, asserted at the write
+        # tools and charged for model usage (monitor_data.tenancy).
+        owner_id=session.get("owner_id"),
     )
     _SCENE_LOOPS[session_id] = (signature, loop)
     _SCENE_LOOPS.move_to_end(session_id)
@@ -328,9 +383,7 @@ async def run_preplay_turn(
 
     phase = session.get("phase", "character_interview")
     legacy_character_interview = (
-        phase == "session_zero"
-        and not session.get("character_id")
-        and not session.get("story_agreements_started")
+        phase == "session_zero" and not session.get("character_id") and not session.get("story_agreements_started")
     )
     if phase in {"character_interview", "awaiting_character"} or legacy_character_interview:
         from .chat_opening import fetch_opening_hook
@@ -338,14 +391,14 @@ async def run_preplay_turn(
         try:
             lore_data = await fetch_opening_hook(session)
             world_lore = lore_data.get("axioms", []) + lore_data.get("facts", [])
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in run_preplay_turn)
             logger.debug("Failed to fetch opening hook for session zero: %s", exc)
 
         try:
             from monitor_agents.character_interview import ground_world_lore
 
             world_lore = ground_world_lore(world_lore, session.get("system_label") or "", system_context)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in run_preplay_turn)
             logger.debug("Failed to ground world lore: %s", exc)
 
         if system_doc and isinstance(system_doc, dict):
@@ -436,7 +489,13 @@ async def run_world_architect_turn(
             user_input=user_content,
             conversation_history=history,
         )
-    except Exception as exc:
+    except QuotaExceededError as exc:
+        logger.info("World Architect turn refused at the daily quota: %s", exc)
+        return (
+            exc.user_message,
+            {"type": "llm_provider_error", "error_class": "quota_exceeded", "error": exc.user_message},
+        )
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in run_world_architect_turn)
         logger.warning("World Architect turn failed: %s", exc)
         return (
             "I encountered an issue processing your request. Could you rephrase or try again?",
@@ -500,7 +559,7 @@ async def run_scene_turn(
             resolved = resolve_actor_character(session)
             if resolved:
                 actor_context = resolved.model_dump(mode="json")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in run_scene_turn)
             logger.debug("Failed to resolve actor character: %s", exc)
 
     if not _AGENTS_AVAILABLE or SceneOrchestrator is None:
@@ -545,11 +604,6 @@ async def run_scene_turn(
     callbacks.gsr_available = gsr_available
     callbacks.get_story_state = get_story_state
 
-    def set_story_state_cache(story_id: str, state_data: dict[str, Any]) -> None:
-        _STORY_STATES[story_id] = state_data
-
-    callbacks.set_story_state_cache = set_story_state_cache
-
     orchestrator = SceneOrchestrator()
     state_dict = {
         "session_id": session_id,
@@ -575,6 +629,11 @@ _CONVERSATION_LOOPS: OrderedDict[str, ConversationLoop | None] = OrderedDict()
 def pop_conversation_loop(session_id: str) -> None:
     """Remove a cached conversation loop."""
     _CONVERSATION_LOOPS.pop(session_id, None)
+
+
+def get_conversation_loop(session_id: str) -> Any:
+    """Return the session's cached ConversationLoop, if one is active."""
+    return _CONVERSATION_LOOPS.get(session_id)
 
 
 # ---------------------------------------------------------------------------
@@ -606,15 +665,30 @@ async def run_end_scene(
         )
 
     loop = _SCENE_LOOPS.get(session_id)
+    was_cached = loop is not None
     loop_instance = loop[1] if loop else None
+    if loop_instance is None and SceneLoop is not None:
+        loop_instance = get_scene_loop(
+            session_id,
+            session,
+            scene_id=scene_id,
+            story_id=story_id,
+        )
 
     narrative = ""
     metadata: dict[str, Any] = {"type": "end_scene", "phase": "active_play"}
 
     try:
         if loop_instance is not None:
-            await loop_instance.finalize()
-            narrative = "Scene ended. All pending changes have been evaluated and committed."
+            if was_cached or _DB_READERS_AVAILABLE:
+                await loop_instance.finalize()
+                narrative = "Scene ended. All pending changes have been evaluated and committed."
+            else:
+                try:
+                    await loop_instance.finalize()
+                    narrative = "Scene ended. All pending changes have been evaluated and committed."
+                except Exception as exc:  # noqa: BLE001  # reason: hermetic no-DB unit tests lack a Mongo checkpointer socket
+                    logger.debug("Skipping uncached SceneLoop.finalize() in no-DB mode: %s", exc)
 
         # Mark scene as finalizing in MongoDB
         if _DB_READERS_AVAILABLE:
@@ -636,6 +710,7 @@ async def run_end_scene(
             story_loop = StoryLoop(
                 story_id=uuid.UUID(story_id),
                 universe_id=uuid.UUID(session["universe_id"]),
+                owner_id=session.get("owner_id"),
             )
             outcome = {"total_minutes_passed": 60}  # default 1-hour scene
             story_result = await story_loop.complete_current_scene(
@@ -660,14 +735,15 @@ async def run_end_scene(
             # Task 8: memory hygiene — drop stale, low-importance, never-recalled
             # memories. Best-effort; failure must not break scene transition.
             try:
+                from functools import partial
                 from monitor_data.tools.mongodb_tools import mongodb_forget_stale_memories
+
                 forget_count = await anyio.to_thread.run_sync(
-                    mongodb_forget_stale_memories,
-                    story_id=uuid.UUID(story_id),
+                    partial(mongodb_forget_stale_memories, story_id=uuid.UUID(story_id))
                 )
                 if forget_count:
                     logger.info("run_end_scene: forgot %d stale memories", forget_count)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in run_end_scene)
                 logger.warning("run_end_scene: memory hygiene failed: %s", exc)
 
             if story_result.get("current_scene_id"):
@@ -686,6 +762,8 @@ async def run_end_scene(
                 session["phase"] = "completed"
                 metadata["story_complete"] = True
                 narrative += "\n\nThe story has reached its conclusion."
+                _SCENE_LOOPS.pop(session_id, None)
+                metadata["scene_loop_reset"] = True
 
             db_save_session(session)
     except Exception as exc:
@@ -728,7 +806,7 @@ async def run_recap_command(
         )
         if not recap_text or len(recap_text.strip()) < 20:
             recap_text = "The story is just beginning. Every legend starts with a first step."
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in run_recap_command)
         logger.warning("RecapAgent failed (story=%s): %s", story_id, exc)
         return (
             "I couldn't gather the story threads right now. Try again later.",
@@ -788,7 +866,7 @@ async def run_start_conversation(
                 "Try a different name, or check the Entities tab.",
                 {"type": "conversation_error", "npc_query": npc_query},
             )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in run_start_conversation)
         logger.debug("NPC lookup failed: %s", exc)
         return (
             f"I had trouble looking up **{npc_query}**. The world memory may be unavailable.",
@@ -806,8 +884,9 @@ async def run_start_conversation(
             scene_id=uuid.UUID(session["scene_id"]) if session.get("scene_id") else None,
             story_id=uuid.UUID(session["story_id"]) if session.get("story_id") else None,
             player_entity_id=uuid.UUID(player_id) if player_id else None,
+            owner_id=session.get("owner_id"),
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in run_start_conversation)
         logger.warning("ConversationLoop.start failed: %s", exc)
         return (
             "Couldn't start the conversation engine.",
@@ -894,7 +973,7 @@ async def run_conversation_turn(
             "social_read": responses[0].get("social_read", {}) if responses else {},
             "relationship_snapshot": responses[0].get("relationship_snapshot", {}) if responses else {},
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in run_conversation_turn)
         logger.warning("ConversationLoop.step failed: %s", exc)
         session.pop("conversation_active", None)
         pop_conversation_loop(session_id)
@@ -943,7 +1022,7 @@ async def _generate_scene_summary(session_id: str, messages: dict[str, list[dict
                 gm_profile={"prompt_override": summary_prompt},
             )
             return summary.strip()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _generate_scene_summary)
             logger.warning("Failed to generate scene summary: %s", exc)
 
     return "The scene concludes."
@@ -978,7 +1057,7 @@ async def run_ooc_turn(
             resolved = resolve_actor_character(session)
             if resolved:
                 character = resolved.model_dump(mode="json")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in run_ooc_turn)
             logger.debug("Failed to resolve actor character for OOC: %s", exc)
 
     if not character:
@@ -1026,7 +1105,7 @@ async def run_ooc_turn(
             gm_profile={"prompt_override": character_prompt},
         )
         narrative = strip_entity_tags(result.get("narrative_text", ""))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in run_ooc_turn)
         logger.warning("OOC turn failed: %s", exc)
         narrative = "The character is unavailable right now."
 

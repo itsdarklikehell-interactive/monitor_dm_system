@@ -10,13 +10,22 @@ from __future__ import annotations
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from monitor_data.db.postgres import PostgresClient
 from monitor_data.schemas.parties import PartyResponse
+from monitor_ui.auth import Principal, get_current_user, get_postgres
+from monitor_ui.ownership import (
+    owned_world_ids,
+    require_entities_owner,
+    require_story_owner,
+    resource_route_guard,
+)
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+
+router = APIRouter(dependencies=[Depends(resource_route_guard)])
 
 
 class PartyCreateRequest(BaseModel):
@@ -38,8 +47,19 @@ class AddMemberRequest(BaseModel):
 
 
 @router.post("", response_model=PartyResponse, status_code=201)
-async def create_party(body: PartyCreateRequest) -> PartyResponse:
+async def create_party(
+    body: PartyCreateRequest,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> PartyResponse:
     """Create a new party for a story (P-13)."""
+    await require_story_owner(db, principal, body.story_id)
+    member_ids = list(body.initial_member_ids or [])
+    if body.active_pc_id:
+        member_ids.append(body.active_pc_id)
+    if body.location_id:
+        member_ids.append(body.location_id)
+    await require_entities_owner(db, principal, member_ids)
     from monitor_data.schemas.parties import PartyCreate
     from monitor_data.tools.neo4j_tools.parties import neo4j_create_party
 
@@ -63,26 +83,42 @@ async def list_parties(
     story_id: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
 ) -> list[PartyResponse]:
-    """List parties, optionally filtered by story_id (P-13)."""
+    """List parties, optionally filtered by story_id (P-13).
+
+    With ``story_id`` the caller must own that story; without it the list is
+    scoped to the caller's universes (empty owned set -> empty list).
+    """
     from monitor_data.schemas.parties import PartyFilter
     from monitor_data.tools.neo4j_tools.parties import neo4j_list_parties
 
+    if story_id:
+        await require_story_owner(db, principal, story_id)
+    owned_w = await owned_world_ids(db, principal)
     try:
         params = PartyFilter(
             story_id=UUID(story_id) if story_id else None,
+            universe_ids=[UUID(i) for i in owned_w] if owned_w is not None else None,
             limit=limit,
             offset=offset,
         )
         return neo4j_list_parties(params)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in list_parties)
         logger.warning("list_parties failed: %s", exc)
         return []
 
 
 @router.post("/{party_id}/members", response_model=PartyResponse)
-async def add_member(party_id: str, body: AddMemberRequest) -> PartyResponse:
-    """Add a character to a party (P-13)."""
+async def add_member(
+    party_id: str,
+    body: AddMemberRequest,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> PartyResponse:
+    """Add a character to a party (P-13). The character must be owned (404 else)."""
+    await require_entities_owner(db, principal, [body.entity_id])
     from monitor_data.schemas.parties import AddPartyMember
     from monitor_data.tools.neo4j_tools.parties import neo4j_add_party_member
 
@@ -101,8 +137,14 @@ async def add_member(party_id: str, body: AddMemberRequest) -> PartyResponse:
 
 
 @router.delete("/{party_id}/members/{entity_id}", response_model=PartyResponse)
-async def remove_member(party_id: str, entity_id: str) -> PartyResponse:
+async def remove_member(
+    party_id: str,
+    entity_id: str,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> PartyResponse:
     """Remove a character from a party (P-13)."""
+    await require_entities_owner(db, principal, [entity_id])
     from monitor_data.schemas.parties import RemovePartyMember
     from monitor_data.tools.neo4j_tools.parties import neo4j_remove_party_member
 
@@ -119,8 +161,14 @@ async def remove_member(party_id: str, entity_id: str) -> PartyResponse:
 
 
 @router.post("/{party_id}/active-pc", response_model=PartyResponse)
-async def set_active_pc(party_id: str, body: AddMemberRequest) -> PartyResponse:
+async def set_active_pc(
+    party_id: str,
+    body: AddMemberRequest,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> PartyResponse:
     """Set the active PC for turn-based actions (P-13)."""
+    await require_entities_owner(db, principal, [body.entity_id])
     from monitor_data.schemas.parties import SetActivePC
     from monitor_data.tools.neo4j_tools.parties import neo4j_set_active_pc
 

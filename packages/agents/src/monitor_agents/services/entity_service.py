@@ -6,6 +6,8 @@ IMPORTS FROM: monitor_data (Layer 1)
 CALLED BY: CLI, UI Routers, Agents
 """
 
+import structlog
+
 import anyio
 from uuid import UUID
 
@@ -23,13 +25,34 @@ from monitor_data.tools.mongodb_tools.working_state import (
 from monitor_data.tools.mongodb_tools.character_sheets import mongodb_list_character_sheets
 from monitor_data.tools.mongodb_tools import mongodb_get_game_system
 
+log = structlog.get_logger()
+
 
 class EntityProgressionService:
     """Service handling character advancement and progression mechanics."""
 
     @staticmethod
     async def process_level_up(character_id: UUID, request: LevelUpRequest) -> LevelUpResponse:
-        """Spend accumulated XP to advance a character to the next level (P-21)."""
+        """Spend accumulated XP to advance a character to the next level (P-21).
+
+        With ``upgrade_ids``, the player's chosen upgrades from the
+        progression offer are applied first, through
+        ``ProgressionLoop.apply_upgrade`` (join task 8) — the offer-and-wait
+        contract: nothing is applied without an explicit selection here.
+        """
+        applied_upgrades: list[str] = []
+        if request.upgrade_ids:
+            if not request.universe_id:
+                raise ValueError("universe_id is required to apply chosen upgrades")
+            from monitor_agents.loops.progression_loop import ProgressionLoop
+
+            progression = ProgressionLoop(entity_id=character_id, universe_id=UUID(str(request.universe_id)))
+            applied = await progression.apply_upgrade(
+                list(request.upgrade_ids),
+                available_xp=request.available_xp,
+            )
+            applied_upgrades = [str(u.get("id")) for u in applied.get("selected_upgrades") or []]
+
         current_xp = 0
         current_level = 1
         state_id: UUID | None = None
@@ -43,8 +66,10 @@ class EntityProgressionService:
                     current_xp = int(ws.state.xp or 0)
                     current_level = int(ws.state.level or 1)
                     state_id = ws.state.state_id
-            except Exception:
-                pass  # Fall through to character sheet
+            except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in process_level_up)
+                log.debug(
+                    "working-state probe failed; falling through to character sheet", exc_info=True
+                )  # Fall through to character sheet
 
         # 1b. Get current XP/level from character sheet
         if current_xp == 0 and not state_id:
@@ -58,8 +83,8 @@ class EntityProgressionService:
                     sheet = sheets.sheets[0]
                     current_xp = sheet.experience_points
                     current_level = sheet.total_level
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in process_level_up)
+                log.debug("character sheet XP probe failed", exc_info=True)
 
         # 2. Load the game system's advancement model
         system_id_str = request.system_id
@@ -72,8 +97,8 @@ class EntityProgressionService:
                 )
                 if sheets.sheets and sheets.sheets[0].game_system_id:
                     system_id_str = str(sheets.sheets[0].game_system_id)
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in process_level_up)
+                log.debug("game system lookup from sheet failed", exc_info=True)
 
         if not system_id_str:
             raise ValueError("No game system specified and none found on character sheet")
@@ -119,6 +144,9 @@ class EntityProgressionService:
                 )
             )
 
+        message = f"Level up! {current_level} → {next_level}"
+        if applied_upgrades:
+            message += f"; applied chosen upgrades: {', '.join(applied_upgrades)}"
         return LevelUpResponse(
             entity_id=str(character_id),
             old_level=current_level,
@@ -126,7 +154,7 @@ class EntityProgressionService:
             xp_remaining=current_xp - (next_entry.xp_required if next_entry and next_entry.xp_required else 0),
             features_gained=features_gained,
             resource_increases=resource_increases,
-            message=f"Level up! {current_level} → {next_level}",
+            message=message,
         )
 
     @staticmethod
@@ -143,8 +171,8 @@ class EntityProgressionService:
                 if ws and getattr(ws, "state", None):
                     current_xp = int(ws.state.xp or 0)
                     current_level = int(ws.state.level or 1)
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in get_downtime_options)
+                log.debug("working-state probe failed for downtime XP", exc_info=True)
 
         if current_xp == 0:
             try:
@@ -159,8 +187,8 @@ class EntityProgressionService:
                     current_level = sheet.total_level
                     if not system_id and sheet.game_system_id:
                         system_id = str(sheet.game_system_id)
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in get_downtime_options)
+                log.debug("character sheet probe failed for downtime", exc_info=True)
 
         # 2. Load advancement model
         if not system_id:

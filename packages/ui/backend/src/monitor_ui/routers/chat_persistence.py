@@ -32,7 +32,7 @@ def _redis_get_json(key: str) -> Any | None:
         from monitor_data.db.redis import get_redis_client
 
         return get_redis_client().get_json(key)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _redis_get_json)
         logger.debug("redis get failed for %s: %s", key, exc)
         return None
 
@@ -42,7 +42,7 @@ def _redis_set_json(key: str, value: Any) -> None:
         from monitor_data.db.redis import get_redis_client
 
         get_redis_client().set_json(key, value, ttl=_CHAT_CACHE_TTL_SECONDS)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _redis_set_json)
         logger.debug("redis set failed for %s: %s", key, exc)
 
 
@@ -51,7 +51,7 @@ def _redis_delete(*keys: str) -> int:
         from monitor_data.db.redis import get_redis_client
 
         return get_redis_client().delete(*keys)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _redis_delete)
         logger.debug("redis delete failed for %s: %s", keys, exc)
         return 0
 
@@ -69,7 +69,7 @@ def _publish_chat_event(session_id: str, event_type: str, payload: dict[str, Any
                 **payload,
             },
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _publish_chat_event)
         logger.debug("publish_chat_event failed for %s: %s", session_id, exc)
 
 
@@ -99,7 +99,7 @@ def db_save_session(session: dict[str, Any]) -> None:
         rows.sort(key=lambda row: row.get("updated_at", ""), reverse=True)
         _redis_set_json(_SESSION_INDEX_KEY, rows[:200])
         _publish_chat_event(session["id"], "session_saved", {"updated_at": session.get("updated_at")})
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in db_save_session)
         logger.debug("db_save_session failed: %s", exc)
 
 
@@ -121,7 +121,7 @@ def db_load_sessions() -> list[dict[str, Any]]:
             if session_id:
                 _redis_set_json(_session_cache_key(str(session_id)), row)
         return rows
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in db_load_sessions)
         logger.debug("db_load_sessions failed: %s", exc)
         return []
 
@@ -163,8 +163,38 @@ def db_save_message(msg: dict[str, Any]) -> None:
                     "timestamp": msg.get("timestamp"),
                 },
             )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in db_save_message)
         logger.debug("db_save_message failed: %s", exc)
+
+
+def db_delete_messages(session_id: str, message_ids: list[str]) -> int:
+    """Delete specific messages from MongoDB `chat_messages` (rewind / G03).
+
+    Also rewrites the shared Redis message cache so a cross-process read
+    cannot serve the excised copy, and publishes a coordination event for
+    other backend processes. Returns the number of documents deleted.
+    """
+    if not message_ids:
+        return 0
+    deleted = 0
+    try:
+        from monitor_data.db.mongodb import get_mongodb_client
+
+        mdb = get_mongodb_client()
+        col = mdb.get_collection("chat_messages")
+        result = col.delete_many({"id": {"$in": list(message_ids)}})
+        deleted = int(getattr(result, "deleted_count", 0) or 0)
+
+        rows = list(col.find({"session_id": session_id}, {"_id": 0}, sort=[("timestamp", 1)]))
+        _redis_set_json(_messages_cache_key(session_id), rows[-_CHAT_MESSAGES_LIMIT:])
+        _publish_chat_event(
+            session_id,
+            "messages_rewound",
+            {"removed": len(message_ids), "deleted": deleted},
+        )
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in db_delete_messages)
+        logger.debug("db_delete_messages failed: %s", exc)
+    return deleted
 
 
 def db_load_messages(session_id: str) -> list[dict[str, Any]]:
@@ -182,7 +212,7 @@ def db_load_messages(session_id: str) -> list[dict[str, Any]]:
         rows = list(col.find({"session_id": session_id}, {"_id": 0}, sort=[("timestamp", 1)]))
         _redis_set_json(cache_key, rows[-_CHAT_MESSAGES_LIMIT:])
         return rows
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in db_load_messages)
         logger.debug("db_load_messages failed: %s", exc)
         return []
 

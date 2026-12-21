@@ -11,15 +11,58 @@ IMPORTS FROM: monitor_agents (Layer 2)
 
 from __future__ import annotations
 
+import structlog
+
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from monitor_data.db.postgres import PostgresClient
+from monitor_ui.auth import Principal, get_current_user, get_postgres, is_local_mode
+from monitor_ui.ownership import owned_world_ids, resource_route_guard
 from pydantic import BaseModel, Field
+
+log = structlog.get_logger()
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(resource_route_guard)])
+
+
+async def _register_world_ownership(
+    db: PostgresClient,
+    principal: Principal,
+    multiverse_id: UUID,
+    universe_id: UUID,
+    multiverse_name: str,
+    universe_name: str,
+) -> None:
+    """Register a freshly forged world in the Postgres ownership registry.
+
+    Skipped in auth-disabled local mode (the local account owns everything).
+    """
+    if is_local_mode(principal):
+        return
+    from .universes import _default_world_bindings
+
+    await db.multiverse_upsert(
+        {
+            "id": str(multiverse_id),
+            "owner_id": principal.user_id,
+            "label": multiverse_name,
+            "active": True,
+        }
+    )
+    await db.world_upsert(
+        {
+            "id": str(universe_id),
+            "owner_id": principal.user_id,
+            "multiverse_id": str(multiverse_id),
+            "label": universe_name,
+            "active": True,
+        }
+    )
+    await db.world_bindings_upsert(_default_world_bindings(str(universe_id)))
 
 
 class QuickWorldRequest(BaseModel):
@@ -134,7 +177,7 @@ def _demo_pc_properties(system_id: UUID | None) -> dict:  # type: ignore
         derived = gsr.derive_resources(stats)
         if derived:
             props["resources"] = {name: {"current": val, "max": val} for name, val in derived.items()}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _demo_pc_properties)
         logger.warning("Demo PC resource derivation failed: %s", exc)
     return props
 
@@ -158,8 +201,8 @@ def _ensure_demo_pc(universe_id: UUID, system_id: UUID | None = None) -> str | N
             if getattr(e, "name", None) == _DEMO_PC_NAME:
                 # reason: dynamic dispatch — getattr fallback union Any | tuple[str, ...]; mypy can't narrow e.id at static-analysis time
                 return str(e.id)  # type: ignore
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _ensure_demo_pc)
+        log.debug("demo PC lookup failed", exc_info=True)
 
     pc = neo4j_create_entity(
         EntityCreate(
@@ -180,14 +223,22 @@ class DemoWorldResponse(QuickWorldResponse):
 
 
 @router.post("/demo-world", response_model=DemoWorldResponse)
-async def demo_world(start_playing: bool = True) -> DemoWorldResponse:
+async def demo_world(
+    start_playing: bool = True,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> DemoWorldResponse:
     """Create (or reuse) the curated Millhaven demo world and a bound session.
 
     Deterministic and LLM-free so the 'Try the demo' button is instant and
-    always works, even with no provider configured.
+    always works, even with no provider configured. In enforced auth mode the
+    reuse lookup is scoped to the caller's own worlds and every newly created
+    world is registered to the caller.
     """
     import anyio
     from monitor_agents.quick_world.agent import QuickWorldResult
+
+    owned_w = await owned_world_ids(db, principal)
 
     def _ensure_demo() -> tuple[QuickWorldResult, bool]:
         from uuid import UUID
@@ -219,8 +270,15 @@ async def demo_world(start_playing: bool = True) -> DemoWorldResponse:
                 mistlands_id = sys.id  # type: ignore
                 break
 
-        # Idempotent: reuse an existing Millhaven demo if present.
-        existing = [u for u in neo4j_list_universes(UniverseFilter(limit=500)) if u.name == _DEMO_NAME]
+        # Idempotent: reuse an existing Millhaven demo if present — scoped to
+        # the caller's own universes in enforced mode (owned IDs predicate).
+        existing = [
+            u
+            for u in neo4j_list_universes(
+                UniverseFilter(limit=500, ids=[UUID(i) for i in owned_w] if owned_w is not None else None)
+            )
+            if u.name == _DEMO_NAME
+        ]
         entities_payload = [
             {"name": n, "type": t, "description": d, "want": w, "tags": []} for (n, t, d, w) in _DEMO_ENTITIES
         ]
@@ -305,6 +363,15 @@ async def demo_world(start_playing: bool = True) -> DemoWorldResponse:
         traceback.print_exc()
         raise HTTPException(502, f"Could not create demo world: {exc}") from exc
 
+    if not reused:
+        # Register the new world to the caller (authoritative registry, D3).
+        try:
+            await _register_world_ownership(
+                db, principal, result.multiverse_id, result.universe_id, "The Mistlands", result.world_name
+            )
+        except Exception as exc:
+            raise HTTPException(503, f"Database unavailable: {exc}") from exc
+
     # Commit the curated content to canon on first creation.
     if not reused:
         from monitor_agents.quick_world.agent import QuickWorldBuilder
@@ -345,7 +412,7 @@ async def demo_world(start_playing: bool = True) -> DemoWorldResponse:
             pc_id: str | None = None
             try:
                 pc_id = await anyio.to_thread.run_sync(_ensure_demo_pc, result.universe_id, mistlands_id)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in _ensure_demo)
                 payload.setdefault("errors", []).append(f"Demo PC bootstrap failed: {exc}")
 
             session = await create_session(
@@ -366,14 +433,40 @@ async def demo_world(start_playing: bool = True) -> DemoWorldResponse:
                 )
             )
             session_id = session.id
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in _ensure_demo)
             payload.setdefault("errors", []).append(f"Session bootstrap failed: {exc}")
 
     return DemoWorldResponse(session_id=session_id, reused=reused, **payload)
 
 
+_NO_PROVIDER = "No usable LLM provider configured"
+
+
+def _generation_error(exc: Exception) -> HTTPException:
+    """A user-readable error for a failed world generation.
+
+    The builder already prefixes "World generation failed"; don't repeat it.
+    A missing AI provider is a setup state, not a crash: say what to do.
+    """
+    msg = str(exc)
+    if _NO_PROVIDER in msg:
+        return HTTPException(
+            503,
+            "No AI provider is set up yet, so worlds can't be generated. "
+            "An admin can add one under Configuration → LLMs. "
+            "You can still create a blank world by hand.",
+        )
+    if not msg.startswith("World generation failed"):
+        msg = f"World generation failed: {msg}"
+    return HTTPException(502, msg)
+
+
 @router.post("/quick-world", response_model=QuickWorldResponse)
-async def quick_world(body: QuickWorldRequest) -> QuickWorldResponse:
+async def quick_world(
+    body: QuickWorldRequest,
+    principal: Principal = Depends(get_current_user),
+    db: PostgresClient = Depends(get_postgres),
+) -> QuickWorldResponse:
     """Expand a seed into a small playable universe and commit it as canon."""
     try:
         from monitor_agents.quick_world.agent import QuickWorldBuilder
@@ -390,7 +483,15 @@ async def quick_world(body: QuickWorldRequest) -> QuickWorldResponse:
         )
     except Exception as exc:
         logger.warning("quick-world build failed: %s", exc)
-        raise HTTPException(502, f"World generation failed: {exc}") from exc
+        raise _generation_error(exc) from exc
+
+    # Register the new world to the caller (authoritative registry, D3).
+    try:
+        await _register_world_ownership(
+            db, principal, result.multiverse_id, result.universe_id, str(result.multiverse_id), result.world_name
+        )
+    except Exception as exc:
+        raise HTTPException(503, f"Database unavailable: {exc}") from exc
 
     # Query MongoDB for "Mistlands Core" system ID
     import anyio
@@ -405,7 +506,7 @@ async def quick_world(body: QuickWorldRequest) -> QuickWorldResponse:
                 # reason: dynamic dispatch — getattr fallback union Any | tuple[str, ...]; mypy can't narrow sys.id at static-analysis time
                 mistlands_id = sys.id  # type: ignore
                 break
-    except Exception:
+    except Exception:  # noqa: BLE001  # reason: optional dependency import: feature disabled on failure (in quick_world)
         mistlands_id = None
 
     payload = result.summary()
@@ -419,7 +520,7 @@ async def quick_world(body: QuickWorldRequest) -> QuickWorldResponse:
             pc_id: str | None = None
             try:
                 pc_id = await anyio.to_thread.run_sync(_ensure_demo_pc, result.universe_id, mistlands_id)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in quick_world)
                 payload.setdefault("errors", []).append(f"Quick-world PC bootstrap failed: {exc}")
 
             session = await create_session(
@@ -438,7 +539,7 @@ async def quick_world(body: QuickWorldRequest) -> QuickWorldResponse:
                 )
             )
             session_id = session.id
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in quick_world)
             logger.warning("quick-world session bootstrap failed: %s", exc)
             payload.setdefault("errors", []).append(f"Session bootstrap failed: {exc}")
 

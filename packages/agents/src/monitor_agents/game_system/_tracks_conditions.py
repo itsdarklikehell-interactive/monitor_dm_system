@@ -35,10 +35,18 @@ import structlog
 
 from ._types import SystemData
 
+log = structlog.get_logger()
+
 logger = structlog.get_logger()
 
 
-_TRIGGER_MIN_SIMILARITY = 0.40  # below this, an event doesn't "match" a trigger
+# Below this, an event doesn't "match" a trigger. Measured with the default
+# nomic-embed-text model by scripts/eval_condition_triggers.py (2026-12-04):
+# ordinary turns that impose no condition peak at 0.473 against the Narrative
+# Weighted triggers, turns that do impose one score 0.498+ on the right
+# trigger. The old 0.40 sat inside that noise band, so every turn picked up
+# "hasted", "blessed", "wounded" and the like.
+_TRIGGER_MIN_SIMILARITY = 0.48
 
 
 # ---------------------------------------------------------------------------
@@ -169,9 +177,15 @@ async def check_condition_triggers(
     for i, (cand, trigger_text) in enumerate(zip(candidates, trigger_texts, strict=False)):
         if not trigger_text:
             continue
-        if score_by_index.get(i, 0.0) < _TRIGGER_MIN_SIMILARITY:
+        # A trigger gated by a tracked number ("HP drops to 0") is decided by
+        # that number: turn prose rarely reads like the trigger text, so the
+        # similarity cut must not silence it.
+        gate = _numeric_gate(trigger_text, context)
+        if gate is not None:
+            if gate:
+                triggered.append(cand)
             continue
-        if not _numeric_threshold_passed(trigger_text, context):
+        if score_by_index.get(i, 0.0) < _TRIGGER_MIN_SIMILARITY:
             continue
         triggered.append(cand)
 
@@ -181,9 +195,14 @@ async def check_condition_triggers(
 def _collect_actor_conditions(context: dict[str, Any] | None) -> list[str]:
     """Pull the active condition list from the context (3 possible shapes)."""
     entities = (context or {}).get("entities", []) or []
+    actor_id = (context or {}).get("actor_id")
     actor_entity = None
     for entity in entities:
-        if entity.get("entity_type") != "location" and actor_entity is None:
+        if actor_id:
+            # A known actor's conditions only; never another entity's.
+            if str(entity.get("id")) == str(actor_id):
+                actor_entity = entity
+        elif entity.get("entity_type") != "location" and actor_entity is None:
             actor_entity = entity
 
     if not actor_entity:
@@ -379,8 +398,8 @@ def _eval_track_max(track: dict[str, Any]) -> int | None:
     if max_formula:
         try:
             return int(eval(str(max_formula), {"__builtins__": {}}, {}))
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _eval_track_max)
+            log.debug("track max formula evaluation failed", exc_info=True)
     return track.get("max_value")
 
 
@@ -390,6 +409,20 @@ def _eval_track_max(track: dict[str, Any]) -> int | None:
 _BELOW_RE = _re.compile(r"(?:below|under|less than)\s*(\d+)")
 _ABOVE_RE = _re.compile(r"(?:above|over|more than|exceeds?)\s*(\d+)")
 _DROP_RE = _re.compile(r"(?:(?:drops?|falls?)\s*(?:to|below|at)?\s*)(\d+)")
+
+
+def _numeric_gate(trigger_text: str, context: dict[str, Any]) -> bool | None:
+    """Whether a number-gated trigger is crossed; None when the trigger has no
+    numeric gate on a tracked value (then only the semantic match decides)."""
+    track_values: dict[str, Any] = context.get("track_values", {}) or {}
+    trigger_lower = trigger_text.lower()
+    names_track = any(key.lower() in trigger_lower for key in track_values)
+    has_clause = bool(
+        _BELOW_RE.search(trigger_lower) or _ABOVE_RE.search(trigger_lower) or _DROP_RE.search(trigger_lower)
+    )
+    if not (names_track and has_clause):
+        return None
+    return _numeric_threshold_passed(trigger_text, context)
 
 
 def _numeric_threshold_passed(trigger_text: str, context: dict[str, Any]) -> bool:

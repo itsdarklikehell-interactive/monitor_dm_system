@@ -55,18 +55,14 @@ class VisualIdentityStatus(StrEnum):
 # =============================================================================
 
 
-def transition_visual_identity_status(
-    current: VisualIdentityStatus, target: VisualIdentityStatus
-) -> bool:
+def transition_visual_identity_status(current: VisualIdentityStatus, target: VisualIdentityStatus) -> bool:
     """Return True if ``current`` may legally transition to ``target``.
 
     Allowed transitions:
         DRAFT      -> APPROVED
         APPROVED   -> SUPERSEDED
     """
-    if not isinstance(current, VisualIdentityStatus) or not isinstance(
-        target, VisualIdentityStatus
-    ):
+    if not isinstance(current, VisualIdentityStatus) or not isinstance(target, VisualIdentityStatus):
         return False
     if current == target:
         return False
@@ -141,13 +137,10 @@ class VisualIdentity(BaseModel):
     def _validate_anchor(self) -> VisualIdentity:
         if self.character_id is None and self.entity_id is None:
             raise ValueError(
-                "VisualIdentity requires an anchor: character_id (card/incarnation) "
-                "or entity_id (canonical entity)."
+                "VisualIdentity requires an anchor: character_id (card/incarnation) or entity_id (canonical entity)."
             )
         if self.entity_id is not None and self.universe_id is None:
-            raise ValueError(
-                "VisualIdentity.entity_id requires universe_id as its canonical anchor."
-            )
+            raise ValueError("VisualIdentity.entity_id requires universe_id as its canonical anchor.")
         return self
 
 
@@ -183,13 +176,10 @@ class VisualIdentityCreate(BaseModel):
     def _validate_anchor(self) -> VisualIdentityCreate:
         if self.character_id is None and self.entity_id is None:
             raise ValueError(
-                "VisualIdentity requires an anchor: character_id (card/incarnation) "
-                "or entity_id (canonical entity)."
+                "VisualIdentity requires an anchor: character_id (card/incarnation) or entity_id (canonical entity)."
             )
         if self.entity_id is not None and self.universe_id is None:
-            raise ValueError(
-                "VisualIdentity.entity_id requires universe_id as its canonical anchor."
-            )
+            raise ValueError("VisualIdentity.entity_id requires universe_id as its canonical anchor.")
         return self
 
 
@@ -242,6 +232,10 @@ class VisualIdentityFilter(BaseModel):
     character_id: str | None = Field(default=None, max_length=200)
     entity_id: UUID | None = None
     universe_id: UUID | None = None
+    owned_universe_ids: list[UUID] | None = Field(
+        default=None, description="With owned_character_ids: only rows anchored to one of these. None = unscoped"
+    )
+    owned_character_ids: list[str] | None = None
     status: VisualIdentityStatus | None = None
     limit: int = Field(default=50, ge=1, le=200)
     offset: int = Field(default=0, ge=0)

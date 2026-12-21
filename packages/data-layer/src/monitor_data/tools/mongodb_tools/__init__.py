@@ -36,6 +36,7 @@ Sub-modules:
 # Tests do @patch("monitor_data.tools.mongodb_tools.get_mongodb_client")
 from monitor_data.db.mongodb import get_mongodb_client
 from monitor_data.db.neo4j import get_neo4j_client
+from monitor_data.tools.mongodb_tools.world_fork import mongodb_fork_universe_data
 from monitor_data.tools.mongodb_tools.change_log import (
     make_change_log_entry,
     mongodb_append_change_log,
@@ -64,6 +65,12 @@ from monitor_data.tools.mongodb_tools.combat import (
     _convert_combat_doc_to_response,
     mongodb_add_combat_log_entry,
     mongodb_add_combat_participant,
+    mongodb_combat_end,
+    mongodb_combat_get,
+    mongodb_combat_next_round,
+    mongodb_combat_set_initiative,
+    mongodb_combat_start,
+    mongodb_combat_update_combatant,
     mongodb_create_combat,
     mongodb_delete_combat,
     mongodb_get_combat,
@@ -82,6 +89,7 @@ from monitor_data.tools.mongodb_tools.conversations import (
     mongodb_get_conversation,
     mongodb_get_recent_conversation_turns,
     mongodb_list_conversations,
+    mongodb_trim_conversation_turns,
     mongodb_update_conversation,
 )
 
@@ -92,6 +100,8 @@ from monitor_data.tools.mongodb_tools.documents import (
     mongodb_find_document_by_filename,
     mongodb_get_document,
     mongodb_list_documents,
+    mongodb_document_owner,
+    mongodb_source_owner,
     mongodb_record_verdict,
     mongodb_update_document,
 )
@@ -126,7 +136,11 @@ from monitor_data.tools.mongodb_tools.game_systems import (
     _load_builtin_game_systems,
     mongodb_create_game_system,
     mongodb_create_rule_override,
+    mongodb_assign_game_system_owners,
+    mongodb_claim_unowned_rules,
+    mongodb_count_game_system_borrowers,
     mongodb_delete_game_system,
+    mongodb_set_game_system_public,
     mongodb_delete_rule_override,
     mongodb_get_game_system,
     mongodb_get_rule_override,
@@ -138,6 +152,20 @@ from monitor_data.tools.mongodb_tools.game_systems import (
 from monitor_data.tools.mongodb_tools.gm_notes import (
     mongodb_get_gm_note,
     mongodb_upsert_gm_note,
+)
+from monitor_data.tools.mongodb_tools.gm_prep import (
+    mongodb_get_gm_prep_bundle,
+    mongodb_upsert_gm_prep_bundle,
+)
+from monitor_data.tools.mongodb_tools.player_share import (
+    mongodb_create_player_share,
+    mongodb_create_shared_artifact,
+    mongodb_get_player_share_by_token,
+    mongodb_get_player_share_for_story,
+    mongodb_get_shared_artifact,
+    mongodb_list_shared_artifacts,
+    mongodb_revoke_player_share,
+    mongodb_set_shared_artifact_published,
 )
 
 # Ingestion Job operations
@@ -179,6 +207,9 @@ from monitor_data.tools.mongodb_tools.knowledge_packs import (
     mongodb_get_knowledge_pack,
     mongodb_list_knowledge_packs,
     mongodb_update_knowledge_pack,
+    mongodb_pack_quality_report,
+    mongodb_publish_knowledge_pack,
+    mongodb_list_published_packs,
 )
 
 # Lorebook operations
@@ -228,6 +259,7 @@ from monitor_data.tools.mongodb_tools.npc_profiles import (
     _npc_profile_doc_to_response,
     mongodb_create_npc_profile,
     mongodb_get_npc_profile,
+    mongodb_get_npc_profiles_by_entities,
     mongodb_update_npc_profile,
 )
 
@@ -287,13 +319,52 @@ from monitor_data.tools.mongodb_tools.prompt_collections import (
     mongodb_update_prompt_collection,
 )
 
+# Character Template operations (G-6)
+from monitor_data.tools.mongodb_tools.character_templates import (
+    mongodb_create_character_template,
+    mongodb_delete_character_template,
+    mongodb_get_character_template,
+    mongodb_increment_character_template_usage,
+    mongodb_list_character_templates,
+    mongodb_update_character_template,
+)
+
+# Marketplace listings (MP-10, MP-11)
+from monitor_data.tools.mongodb_tools.marketplace import (
+    mongodb_create_marketplace_listing,
+    mongodb_get_marketplace_listing,
+    mongodb_increment_marketplace_import_count,
+    mongodb_list_marketplace_listings,
+    mongodb_republish_marketplace_listing,
+    mongodb_set_marketplace_listing_status,
+    mongodb_universe_has_ingested_content,
+    mongodb_update_marketplace_listing,
+)
+
 # Proposed Change operations
 from monitor_data.tools.mongodb_tools.proposals import (
     _convert_proposed_change_doc_to_response,
     mongodb_create_proposed_change,
+    mongodb_defer_proposed_change,
+    mongodb_edit_proposed_change,
+    mongodb_find_interrupted_corrections,
     mongodb_get_proposed_change,
     mongodb_list_proposed_changes,
+    mongodb_flag_proposal_review,
+    mongodb_mark_correction_stalled,
+    mongodb_retract_proposed_change,
+    mongodb_restore_retracted_proposal,
     mongodb_update_proposed_change,
+)
+
+# Session Recorder entries (CF-1 / G03 — mid-session strike/edit)
+from monitor_data.tools.mongodb_tools.session_entries import (
+    STRIKE_REASON,
+    mongodb_delete_session_entry,
+    mongodb_get_session_entry,
+    mongodb_list_session_entries,
+    mongodb_restore_session_entry,
+    mongodb_update_session_entry,
 )
 
 # Random Table operations
@@ -344,8 +415,12 @@ from monitor_data.tools.mongodb_tools.snapshots import (
 from monitor_data.tools.mongodb_tools.stories import (
     _calculate_pacing_metrics,
     _convert_story_outline_doc_to_response,
+    mongodb_append_story_ledger_entry,
     mongodb_create_story_outline,
+    mongodb_get_arc_recap,
     mongodb_get_story_outline,
+    mongodb_list_story_ledger_entries,
+    mongodb_save_arc_recap,
     mongodb_update_story_outline,
 )
 
@@ -401,6 +476,34 @@ from monitor_data.tools.mongodb_tools.working_state import (
     mongodb_update_working_state,
 )
 
+# World Clock operations (CF-11 Advance World Time)
+# Audio capture transcripts (CF-10 / G02)
+from monitor_data.tools.mongodb_tools.transcripts import (
+    mongodb_create_transcript,
+    mongodb_delete_transcript,
+    mongodb_get_transcript,
+    mongodb_list_transcripts,
+    mongodb_update_transcript,
+)
+
+# Per-character knowledge audit (CF-15 / G09)
+from monitor_data.tools.mongodb_tools.knowledge_audit import (
+    mongodb_list_knowledge_audit,
+)
+
+# Canon override audit trail (G08)
+from monitor_data.tools.mongodb_tools.canon_audit import (
+    mongodb_list_canon_overrides,
+    mongodb_record_canon_override,
+)
+from monitor_data.tools.mongodb_tools.world_clock import (
+    mongodb_advance_world_clock,
+    mongodb_get_world_clock,
+    mongodb_list_due_deadlines,
+    mongodb_record_offscreen_summary,
+    mongodb_upsert_world_deadline,
+)
+
 __all__ = [
     # Scenes
     "get_mongodb_client",
@@ -419,18 +522,60 @@ __all__ = [
     "make_change_log_entry",
     "mongodb_append_change_log",
     "mongodb_list_change_log",
+    # Character templates (G-6)
+    "mongodb_create_character_template",
+    "mongodb_delete_character_template",
+    "mongodb_get_character_template",
+    "mongodb_increment_character_template_usage",
+    "mongodb_list_character_templates",
+    "mongodb_update_character_template",
+    # Marketplace listings (MP-10, MP-11)
+    "mongodb_create_marketplace_listing",
+    "mongodb_get_marketplace_listing",
+    "mongodb_increment_marketplace_import_count",
+    "mongodb_list_marketplace_listings",
+    "mongodb_republish_marketplace_listing",
+    "mongodb_set_marketplace_listing_status",
+    "mongodb_update_marketplace_listing",
+    "mongodb_universe_has_ingested_content",
     # Proposals
     "_convert_proposed_change_doc_to_response",
     "mongodb_create_proposed_change",
+    "mongodb_list_canon_overrides",
+    "mongodb_list_knowledge_audit",
+    "mongodb_create_transcript",
+    "mongodb_delete_transcript",
+    "mongodb_get_transcript",
+    "mongodb_list_transcripts",
+    "mongodb_update_transcript",
+    "mongodb_record_canon_override",
+    "mongodb_defer_proposed_change",
+    "mongodb_edit_proposed_change",
     "mongodb_get_proposed_change",
     "mongodb_list_proposed_changes",
+    "mongodb_flag_proposal_review",
+    "mongodb_find_interrupted_corrections",
+    "mongodb_mark_correction_stalled",
+    "mongodb_retract_proposed_change",
+    "mongodb_restore_retracted_proposal",
     "mongodb_update_proposed_change",
+    # Session Recorder entries (CF-1 / G03)
+    "STRIKE_REASON",
+    "mongodb_get_session_entry",
+    "mongodb_list_session_entries",
+    "mongodb_update_session_entry",
+    "mongodb_delete_session_entry",
+    "mongodb_restore_session_entry",
     # Stories
     "_convert_story_outline_doc_to_response",
     "_calculate_pacing_metrics",
     "mongodb_create_story_outline",
     "mongodb_get_story_outline",
     "mongodb_update_story_outline",
+    "mongodb_append_story_ledger_entry",
+    "mongodb_list_story_ledger_entries",
+    "mongodb_save_arc_recap",
+    "mongodb_get_arc_recap",
     # Combat
     "_convert_combat_doc_to_response",
     "mongodb_create_combat",
@@ -443,6 +588,13 @@ __all__ = [
     "mongodb_remove_combat_participant",
     "mongodb_add_combat_log_entry",
     "mongodb_set_combat_outcome",
+    # Session combat tracker (CF-9)
+    "mongodb_combat_start",
+    "mongodb_combat_get",
+    "mongodb_combat_update_combatant",
+    "mongodb_combat_set_initiative",
+    "mongodb_combat_next_round",
+    "mongodb_combat_end",
     # Resolutions
     "_convert_resolution_doc_to_response",
     "mongodb_create_resolution",
@@ -464,7 +616,11 @@ __all__ = [
     "mongodb_get_game_system",
     "mongodb_list_game_systems",
     "mongodb_update_game_system",
+    "mongodb_assign_game_system_owners",
+    "mongodb_claim_unowned_rules",
+    "mongodb_count_game_system_borrowers",
     "mongodb_delete_game_system",
+    "mongodb_set_game_system_public",
     "mongodb_create_rule_override",
     "mongodb_get_rule_override",
     "mongodb_list_rule_overrides",
@@ -539,12 +695,15 @@ __all__ = [
     "mongodb_create_document",
     "mongodb_get_document",
     "mongodb_list_documents",
+    "mongodb_document_owner",
+    "mongodb_source_owner",
     "mongodb_update_document",
     "mongodb_record_verdict",
     # NPC Profiles
     "_npc_profile_doc_to_response",
     "mongodb_create_npc_profile",
     "mongodb_get_npc_profile",
+    "mongodb_get_npc_profiles_by_entities",
     "mongodb_update_npc_profile",
     # Character operations
     "mongodb_get_character",
@@ -554,6 +713,7 @@ __all__ = [
     "mongodb_get_conversation",
     "mongodb_get_recent_conversation_turns",
     "mongodb_append_conversation_turn",
+    "mongodb_trim_conversation_turns",
     "mongodb_update_conversation",
     "mongodb_list_conversations",
     # Profiles
@@ -582,6 +742,18 @@ __all__ = [
     # GM Notes (P2.3)
     "mongodb_get_gm_note",
     "mongodb_upsert_gm_note",
+    # GM Prep bundles (CF-7 prep-to-table)
+    "mongodb_get_gm_prep_bundle",
+    "mongodb_upsert_gm_prep_bundle",
+    # Player share links + shared artifacts (CF-14)
+    "mongodb_create_player_share",
+    "mongodb_get_player_share_by_token",
+    "mongodb_get_player_share_for_story",
+    "mongodb_revoke_player_share",
+    "mongodb_create_shared_artifact",
+    "mongodb_get_shared_artifact",
+    "mongodb_list_shared_artifacts",
+    "mongodb_set_shared_artifact_published",
     # World Snapshots
     "mongodb_create_world_snapshot",
     "mongodb_get_world_snapshot",
@@ -663,4 +835,15 @@ __all__ = [
     "mongodb_get_visual_identity",
     "mongodb_list_visual_identities",
     "mongodb_update_visual_identity_status",
+    # World fork (multi-world)
+    "mongodb_fork_universe_data",
+    "mongodb_pack_quality_report",
+    "mongodb_publish_knowledge_pack",
+    "mongodb_list_published_packs",
+    # World clock (CF-11 Advance World Time)
+    "mongodb_get_world_clock",
+    "mongodb_advance_world_clock",
+    "mongodb_list_due_deadlines",
+    "mongodb_upsert_world_deadline",
+    "mongodb_record_offscreen_summary",
 ]

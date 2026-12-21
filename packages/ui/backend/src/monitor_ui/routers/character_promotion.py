@@ -21,26 +21,29 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from monitor_agents.dspy_runtime import dspy_context_for
 from monitor_agents.ingestion import session_ingest as _session_ingest
 from monitor_data.db import mongodb as _mongodb
 from monitor_data.schemas.base import Authority, ProposalType, ProposalStatus
+
+from monitor_ui.auth import Principal, get_current_user
+from monitor_ui.ownership import require_character_owner, resource_route_guard
 
 from . import character_storage as _character_storage
 
 logger = structlog.get_logger()
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(resource_route_guard)])
 
 
 class PromotionRequest(BaseModel):
     conversation_id: str | None = Field(
         default=None,
         description=(
-            "Conversation to promote. If omitted, the most recent active "
-            "conversation for this character is used."
+            "Conversation to promote. If omitted, the most recent active conversation for this character is used."
         ),
     )
     context: str | None = Field(
@@ -79,9 +82,7 @@ def _find_target_conversation(character_id: str, conversation_id: str | None) ->
     if conversation_id:
         doc = coll.find_one({"conversation_id": conversation_id})
         if not doc:
-            raise HTTPException(
-                status_code=404, detail=f"Conversation {conversation_id} not found."
-            )
+            raise HTTPException(status_code=404, detail=f"Conversation {conversation_id} not found.")
         return doc  # type: ignore[no-any-return]
     active = coll.find_one(
         {"status": "active", "lorebook_character_ids": character_id},
@@ -101,7 +102,9 @@ def _find_target_conversation(character_id: str, conversation_id: str | None) ->
     response_model=PromotionPreview,
 )
 async def promote_character(
-    character_id: str, body: PromotionRequest | None = None
+    character_id: str,
+    body: PromotionRequest | None = None,
+    principal: Principal = Depends(get_current_user),
 ) -> PromotionPreview:
     """Promote a light-RP character's conversation history to ProposedChanges.
 
@@ -113,6 +116,7 @@ async def promote_character(
     ``content`` for the diff view to look up.
     """
     body = body or PromotionRequest()
+    await require_character_owner(principal, character_id)
     char = _character_storage.get_character(character_id)
     if not char:
         raise HTTPException(status_code=404, detail=f"Character {character_id} not found.")
@@ -130,7 +134,8 @@ async def promote_character(
         f"Promoting light-RP conversation history for character '{char.get('name', character_id)}'."
     )
 
-    extraction = _session_ingest.SessionListenerModule().forward(turns=turns_text, context=context)
+    with dspy_context_for("session_listener"):
+        extraction = _session_ingest.SessionListenerModule().forward(turns=turns_text, context=context)
 
     conv_anchor = str(conv.get("conversation_id"))
     proposal_ids: list[str] = []
@@ -166,7 +171,7 @@ async def promote_character(
                 "updated_at": now,
             }
             _mongodb.get_mongodb_client().get_collection("proposed_changes").insert_one(doc)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _emit)
             logger.warning("promotion_proposal_create_failed", exc_info=True)
             skipped.append(str(exc))
             return

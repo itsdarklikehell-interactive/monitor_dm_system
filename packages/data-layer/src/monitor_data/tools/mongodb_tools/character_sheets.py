@@ -14,6 +14,7 @@ from monitor_data.schemas.character_sheets import (
     CharacterSheetUpdate,
     SheetHistoryEntry,
 )
+from monitor_data.tenancy import assert_entity_write, game_system_scope
 
 # =============================================================================
 # CHARACTER SHEET OPERATIONS
@@ -53,6 +54,7 @@ def _character_sheet_doc_to_response(doc: dict[str, Any]) -> CharacterSheetRespo
 
 def mongodb_create_character_sheet(params: CharacterSheetCreate) -> CharacterSheetResponse:
     """Create a durable character sheet for an existing entity instance."""
+    assert_entity_write(params.entity_id, resource="character_sheet")
     mongo_client = get_mongodb_client()
     neo4j_client = get_neo4j_client()
     sheets = mongo_client["character_sheets"]
@@ -79,7 +81,9 @@ def mongodb_create_character_sheet(params: CharacterSheetCreate) -> CharacterShe
         # system_id is stored as a string; querying with a native uuid.UUID
         # raises "cannot encode native uuid.UUID" under the default
         # UuidRepresentation, so match on the string form only.
-        system_doc = mongo_client["game_systems"].find_one({"system_id": str(params.game_system_id)})
+        system_doc = mongo_client["game_systems"].find_one(
+            {"system_id": str(params.game_system_id), **game_system_scope()}
+        )
         if not system_doc:
             raise ValueError(f"Game system {params.game_system_id} not found")
 
@@ -135,6 +139,7 @@ def mongodb_update_character_sheet(
     existing = sheets.find_one({"sheet_id": str(sheet_id)})
     if not existing:
         raise ValueError(f"Character sheet {sheet_id} not found")
+    assert_entity_write(existing.get("entity_id"), resource="character_sheet")
 
     update_fields: dict[str, Any] = {"updated_at": datetime.now(UTC)}
     for field_name in (
@@ -150,6 +155,7 @@ def mongodb_update_character_sheet(
         "special_abilities",
         "spells_known",
         "notes",
+        "source_persona_id",
     ):
         value = getattr(params, field_name)
         if value is not None:
@@ -188,6 +194,8 @@ def mongodb_list_character_sheets(
     sheets = mongo_client["character_sheets"]
 
     query: dict[str, Any] = {}
+    if params.entity_ids is not None:
+        query["$and"] = [{"entity_id": {"$in": [str(e) for e in params.entity_ids]}}]
     if params.entity_id:
         query["entity_id"] = str(params.entity_id)
     if params.game_system_id:

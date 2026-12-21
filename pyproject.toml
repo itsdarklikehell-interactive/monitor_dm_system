@@ -34,6 +34,7 @@ dev = [
     # Contract testing & property-based testing
     "deal>=4.0.0,<4.25.0",
     "hypothesis>=6.0.0",
+    "inline-snapshot>=0.20",
 ]
 
 [dependency-groups]
@@ -48,8 +49,11 @@ dev = [
     "hypothesis>=6.0.0",
     "pytest-cov>=7.1.0",
     "pytest-timeout>=2.3",
+    "pytest-xdist>=3.5",
     "pytest-socket>=0.7",
     "cosmic-ray>=8.0",
+    "inline-snapshot>=0.20",
+    "mongomock>=4.3.0",
 ]
 
 [tool.uv.sources]
@@ -160,3 +164,18 @@ disable_error_code = [
     "no-untyped-def",
     "type-arg",
 ]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+# Anti-reward-hacking: silent exception swallowing is the classic "fix" that
+# turns a failing pipeline green by disabling it. E722 (bare except) is already
+# on via the default E7 ruleset; listed here so the policy is explicit.
+extend-select = ["BLE001", "S110", "S112", "E722"]
+
+[tool.ruff.lint.per-file-ignores]
+# CLI/ops scripts bootstrap sys.path before their imports by design; the
+# import-not-at-top pattern is deliberate there, not an ordering mistake.
+"scripts/*" = ["E402"]

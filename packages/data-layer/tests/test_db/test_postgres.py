@@ -5,6 +5,7 @@ Covers all PostgresClient public methods with mocked asyncpg pool.
 """
 
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import pytest
 
@@ -28,6 +29,8 @@ def mock_pool():
     """Return a mocked asyncpg pool with async context-manager connections."""
     pool = AsyncMock()
     conn = AsyncMock()
+    # Default: no stored migration checksum rows (schema not yet applied)
+    conn.fetchrow = AsyncMock(return_value=None)
     # Mock transaction as async context manager
     tx = AsyncMock()
     tx.__aenter__ = AsyncMock(return_value=None)
@@ -65,8 +68,86 @@ async def test_connect_creates_pool_and_applies_schema(mock_pool):
     assert c._pool is pool
     pool.acquire.assert_called()
     conn.execute.assert_called()
-    # schema applied (first call is schema DDL)
-    assert "CREATE TABLE" in conn.execute.call_args_list[0][0][0]
+    # schema applied (first call is schema DDL, serialized by xact advisory lock)
+    ddl = conn.execute.call_args_list[0][0][0]
+    assert "pg_advisory_xact_lock" in ddl
+    assert "CREATE TABLE" in ddl
+    conn.transaction.assert_called()
+
+
+def test_multi_loop_reuses_per_loop_pools_and_applies_schema_once(mock_pool):
+    import asyncio
+
+    pool1, conn1 = mock_pool
+    pool2 = AsyncMock()
+    pool2.acquire = pool1.acquire
+    pool2.close = AsyncMock()
+    created = [pool1, pool2]
+
+    async def fake_create_pool(*_args, **_kwargs):
+        return created.pop(0)
+
+    c = PostgresClient(dsn="postgresql://test")
+    loop1 = asyncio.new_event_loop()
+    loop2 = asyncio.new_event_loop()
+    try:
+        with patch("monitor_data.db.postgres.asyncpg.create_pool", side_effect=fake_create_pool) as create_mock:
+            assert loop1.run_until_complete(c._get_pool()) is pool1
+            assert loop2.run_until_complete(c._get_pool()) is pool2
+            # Switching back to loop1 reuses pool1 instead of creating a third pool
+            assert loop1.run_until_complete(c._get_pool()) is pool1
+            assert create_mock.call_count == 2
+        # Schema DDL was executed only once across both event loops
+        # (one _apply_schema run = DDL + migration SQL + migration-record insert)
+        ddl_calls = [c for c in conn1.execute.call_args_list if "pg_advisory_xact_lock" in str(c[0][0])]
+        assert len(ddl_calls) == 1
+    finally:
+        loop1.close()
+        loop2.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_loop_connect_creates_single_pool(mock_pool):
+    import asyncio
+
+    pool, _conn = mock_pool
+
+    async def slow_create_pool(*_args, **_kwargs):
+        await asyncio.sleep(0.01)
+        return pool
+
+    c = PostgresClient(dsn="postgresql://test")
+    with patch("monitor_data.db.postgres.asyncpg.create_pool", side_effect=slow_create_pool) as create_mock:
+        p1, p2 = await asyncio.gather(c._get_pool(), c._get_pool())
+    assert p1 is pool and p2 is pool
+    assert create_mock.call_count == 1
+
+
+def test_close_releases_current_loop_pool_even_after_other_loop_connects(mock_pool):
+    import asyncio
+
+    pool1, _conn1 = mock_pool
+    pool2 = AsyncMock()
+    pool2.acquire = pool1.acquire
+    pool2.close = AsyncMock()
+    created = [pool1, pool2]
+
+    async def fake_create_pool(*_args, **_kwargs):
+        return created.pop(0)
+
+    c = PostgresClient(dsn="postgresql://test")
+    loop1 = asyncio.new_event_loop()
+    loop2 = asyncio.new_event_loop()
+    try:
+        with patch("monitor_data.db.postgres.asyncpg.create_pool", side_effect=fake_create_pool):
+            loop1.run_until_complete(c._get_pool())
+            loop2.run_until_complete(c._get_pool())
+            # Now c._pool points at pool2, but closing on loop1 must still close pool1
+            loop1.run_until_complete(c.close())
+            pool1.close.assert_awaited_once()
+    finally:
+        loop1.close()
+        loop2.close()
 
 
 @pytest.mark.asyncio
@@ -349,17 +430,21 @@ async def test_llm_task_attempts_list_with_filters(client):
 async def test_worlds_list(client):
     c, conn = client
     conn.fetch = AsyncMock(return_value=[{"id": "w1", "name": "Test World"}])
-    result = await c.worlds_list()
+    owner = uuid4()
+    result = await c.worlds_list(owner)
     assert len(result) == 1
+    assert "WHERE owner_id = $1" in conn.fetch.call_args[0][0]
+    assert conn.fetch.call_args[0][1] == owner
 
 
 @pytest.mark.asyncio
 async def test_worlds_list_active_only(client):
     c, conn = client
     conn.fetch = AsyncMock(return_value=[])
-    await c.worlds_list(active_only=True)
+    await c.worlds_list(uuid4(), active_only=True)
     sql = conn.fetch.call_args[0][0]
-    assert "WHERE active = TRUE" in sql
+    assert "WHERE owner_id = $1" in sql
+    assert "AND active = TRUE" in sql
 
 
 @pytest.mark.asyncio
@@ -530,7 +615,7 @@ async def test_mode_set(client):
 async def test_pref_get_found(client):
     c, conn = client
     conn.fetchrow = AsyncMock(return_value={"value": {"theme": "dark"}})
-    result = await c.pref_get("ui")
+    result = await c.pref_get(uuid4(), "ui")
     assert result["theme"] == "dark"
 
 
@@ -538,14 +623,14 @@ async def test_pref_get_found(client):
 async def test_pref_get_not_found(client):
     c, conn = client
     conn.fetchrow = AsyncMock(return_value=None)
-    assert await c.pref_get("ui") is None
+    assert await c.pref_get(uuid4(), "ui") is None
 
 
 @pytest.mark.asyncio
 async def test_pref_set(client):
     c, conn = client
-    await c.pref_set("ui", {"theme": "light"})
-    assert "INSERT INTO user_preferences" in conn.execute.call_args[0][0]
+    await c.pref_set(uuid4(), "ui", {"theme": "light"})
+    assert "INSERT INTO user_preferences_by_user" in conn.execute.call_args[0][0]
 
 
 # =============================================================================

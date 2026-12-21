@@ -17,6 +17,8 @@ from monitor_data.schemas.parties import (
     RemovePartyMember,
     SetActivePC,
 )
+from monitor_data.tenancy import assert_party_write, assert_story_write
+from monitor_data.tools._shared import to_native_datetime
 from monitor_data.tools.neo4j_tools._helpers import verify_node_exists
 
 # PARTY OPERATIONS (DL-15)
@@ -39,6 +41,7 @@ def neo4j_create_party(params: PartyCreate) -> PartyResponse:
     Raises:
         ValueError: If story_id doesn't exist or initial_member_ids invalid
     """
+    assert_story_write(params.story_id, resource="party")
     client = get_neo4j_client()
 
     # Verify story exists
@@ -129,7 +132,7 @@ def neo4j_create_party(params: PartyCreate) -> PartyResponse:
                     entity_id=entity_id,
                     role=r.get("role"),
                     position=r.get("position"),
-                    joined_at=r["joined_at"],
+                    joined_at=to_native_datetime(r["joined_at"]),
                 )
             )
 
@@ -188,7 +191,7 @@ def neo4j_get_party(party_id: UUID) -> PartyResponse | None:
             entity_id=UUID(m["entity_id"]),
             role=m.get("role"),
             position=m.get("position"),
-            joined_at=m["joined_at"],
+            joined_at=to_native_datetime(m["joined_at"]),
         )
         for m in member_data
         if m.get("entity_id")
@@ -206,8 +209,8 @@ def neo4j_get_party(party_id: UUID) -> PartyResponse | None:
         location_id=UUID(p["location_id"]) if p.get("location_id") else None,
         formation=formation,
         members=members,
-        created_at=p["created_at"],
-        updated_at=p.get("updated_at"),
+        created_at=to_native_datetime(p["created_at"]),
+        updated_at=to_native_datetime(p.get("updated_at")),
     )
 
 
@@ -233,6 +236,16 @@ def neo4j_list_parties(params: PartyFilter = PartyFilter()) -> list[PartyRespons
     if params.story_id:
         where_clauses.append("p.story_id = $story_id")
         query_params["story_id"] = str(params.story_id)
+
+    if params.party_id:
+        where_clauses.append("p.id = $party_id")
+        query_params["party_id"] = str(params.party_id)
+
+    if params.universe_ids is not None:
+        # Parties inherit ownership through their story's universe (plan D3).
+        # An empty list matches nothing — never an unscoped fallback.
+        where_clauses.append("EXISTS { MATCH (s:Story {id: p.story_id}) WHERE s.universe_id IN $universe_ids }")
+        query_params["universe_ids"] = [str(u) for u in params.universe_ids]
 
     if params.status:
         where_clauses.append("p.status = $status")
@@ -272,7 +285,7 @@ def neo4j_list_parties(params: PartyFilter = PartyFilter()) -> list[PartyRespons
                 entity_id=UUID(m["entity_id"]),
                 role=m.get("role"),
                 position=m.get("position"),
-                joined_at=m["joined_at"],
+                joined_at=to_native_datetime(m["joined_at"]),
             )
             for m in member_data
             if m.get("entity_id")
@@ -290,8 +303,8 @@ def neo4j_list_parties(params: PartyFilter = PartyFilter()) -> list[PartyRespons
                 location_id=UUID(p["location_id"]) if p.get("location_id") else None,
                 formation=formation,
                 members=members,
-                created_at=p["created_at"],
-                updated_at=p.get("updated_at"),
+                created_at=to_native_datetime(p["created_at"]),
+                updated_at=to_native_datetime(p.get("updated_at")),
             )
         )
 
@@ -314,6 +327,7 @@ def neo4j_add_party_member(params: AddPartyMember) -> PartyResponse:
     Raises:
         ValueError: If party or entity not found, or entity not a character
     """
+    assert_party_write(params.party_id, resource="party")
     client = get_neo4j_client()
 
     # Verify party exists
@@ -378,6 +392,7 @@ def neo4j_remove_party_member(params: RemovePartyMember) -> PartyResponse:
     Raises:
         ValueError: If party not found
     """
+    assert_party_write(params.party_id, resource="party")
     client = get_neo4j_client()
 
     # Verify party exists
@@ -431,6 +446,7 @@ def neo4j_set_active_pc(params: SetActivePC) -> PartyResponse:
     Raises:
         ValueError: If party not found or entity not a member
     """
+    assert_party_write(params.party_id, resource="party")
     client = get_neo4j_client()
 
     # Verify party exists and entity is a member
@@ -483,6 +499,7 @@ def neo4j_update_party_status(party_id: UUID, status: PartyStatus) -> PartyRespo
     Raises:
         ValueError: If party not found
     """
+    assert_party_write(party_id, resource="party")
     client = get_neo4j_client()
 
     # Verify party exists
@@ -531,6 +548,7 @@ def neo4j_update_party_location(party_id: UUID, location_id: UUID | None) -> Par
     Raises:
         ValueError: If party not found
     """
+    assert_party_write(party_id, resource="party")
     client = get_neo4j_client()
 
     # Verify party exists
@@ -579,6 +597,7 @@ def neo4j_update_party_formation(party_id: UUID, formation: list[UUID]) -> Party
     Raises:
         ValueError: If party not found
     """
+    assert_party_write(party_id, resource="party")
     client = get_neo4j_client()
 
     # Verify party exists
@@ -633,6 +652,7 @@ def neo4j_delete_party(party_id: UUID) -> dict[str, Any]:
     Raises:
         ValueError: If party not found
     """
+    assert_party_write(party_id, resource="party")
     client = get_neo4j_client()
 
     # Verify party exists

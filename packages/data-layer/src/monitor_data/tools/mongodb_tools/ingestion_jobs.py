@@ -15,6 +15,7 @@ from monitor_data.schemas.ingestion_jobs import (
     IngestionStage,
     LastError,
 )
+from monitor_data.tenancy import acting_owner
 
 # =============================================================================
 # INGESTION JOB TOOLS
@@ -48,6 +49,7 @@ def _convert_ingestion_job_doc(doc: dict[str, Any]) -> IngestionJobResponse:
         source_id=UUID(doc["source_id"]),
         doc_id=UUID(doc["doc_id"]),
         source_title=doc.get("source_title", ""),
+        owner_id=doc.get("owner_id"),
         status=IngestionStatus(doc["status"]),
         current_stage=IngestionStage(doc["current_stage"]) if doc.get("current_stage") else None,
         pipeline_stages=[IngestionStage(s) for s in doc.get("pipeline_stages", [])],
@@ -72,6 +74,7 @@ def _convert_ingestion_job_doc(doc: dict[str, Any]) -> IngestionJobResponse:
         next_retry_at=doc.get("next_retry_at"),
         partial=doc.get("partial", False),
         kill_reason=doc.get("kill_reason"),
+        decomposition=doc.get("decomposition"),
         errors=doc.get("errors", []),
         warnings=doc.get("warnings", []),
         activity_log=doc.get("activity_log", []),
@@ -106,6 +109,10 @@ def mongodb_create_ingestion_job(params: IngestionJobCreate) -> IngestionJobResp
 
     doc = {
         "job_id": str(job_id),
+        # Server-stamped owner: explicit param wins, else the acting owner
+        # bound for this context (no owner in worker threads/scripts = None;
+        # the router stamps the authenticated creator explicitly there).
+        "owner_id": params.owner_id or (str(owner) if (owner := acting_owner()) else None),
         "universe_id": str(params.universe_id),
         "source_id": str(params.source_id),
         "doc_id": str(params.doc_id),
@@ -198,7 +205,9 @@ def mongodb_update_ingestion_job(job_id: UUID, params: IngestionJobUpdate) -> In
         return normalized
 
     fields_set = set(getattr(params, "model_fields_set", set()))
-    update_fields: dict[str, Any] = {}
+    # Any update means the job is alive. The stale-job watchdog reads this, and without it every
+    # job counted as stale once its age passed the limit, however well it was progressing.
+    update_fields: dict[str, Any] = {"stage_last_progress_at": datetime.now(UTC)}
     if params.status is not None:
         update_fields["status"] = params.status.value
     if params.current_stage is not None:
@@ -249,6 +258,8 @@ def mongodb_update_ingestion_job(job_id: UUID, params: IngestionJobUpdate) -> In
         update_fields["kill_reason"] = params.kill_reason
     if "pack_id" in fields_set and params.pack_id is not None:
         update_fields["pack_id"] = str(params.pack_id)
+    if params.decomposition is not None:
+        update_fields["decomposition"] = params.decomposition.model_dump(mode="json")
     if params.processing_checklist is not None:
         update_fields["processing_checklist"] = list(params.processing_checklist)
     if params.failed_sections is not None:
@@ -331,6 +342,8 @@ def mongodb_list_ingestion_jobs(params: IngestionJobFilter) -> IngestionJobListR
         query["universe_id"] = str(params.universe_id)
     if params.source_id:
         query["source_id"] = str(params.source_id)
+    if params.owner_id:
+        query["owner_id"] = params.owner_id
     if params.status:
         query["status"] = params.status.value
 
@@ -390,3 +403,9 @@ def mongodb_delete_ingestion_job(job_id: UUID) -> bool:
 
     jobs_collection.delete_one({"job_id": str(job_id)})
     return True
+
+
+def mongodb_set_ingestion_job_owner(job_id: UUID | str, owner_id: str) -> None:
+    """Stamp the owning user on a job (called by the router at submission)."""
+    mongodb = get_mongodb_client()
+    mongodb.get_collection("ingestion_jobs").update_one({"job_id": str(job_id)}, {"$set": {"owner_id": owner_id}})

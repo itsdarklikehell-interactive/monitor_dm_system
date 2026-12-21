@@ -92,10 +92,40 @@ class BaseAgent(ABC):
         self.agent_type = agent_type
         self.agent_id = agent_id
         self.model = model or settings.llm_model
+        # Active world's DB bindings (set by load_world_context); empty dict
+        # means the default single-world layout.
+        self.world_context: dict[str, Any] = {}
 
     # ------------------------------------------------------------------
     # Structured LLM calls
     # ------------------------------------------------------------------
+
+    async def load_world_context(self) -> dict[str, Any]:
+        """Load the active world's DB bindings and apply the Mongo collection prefix.
+
+        Reads active_world (joined with world_db_bindings) from Postgres, then:
+        - sets the Mongo client's collection prefix so get_collection() resolves
+          to the world's prefixed collections,
+        - exposes qdrant_collection / minio_prefix for loops that address those
+          stores directly.
+
+        Returns the context dict (also stored on self.world_context).
+        """
+        from monitor_data.db.mongodb import get_mongodb_client
+
+        pg = get_postgres_client()
+        active = await pg.active_world_get()
+        active = active or {}
+        mongo_prefix: str = str(active.get("mongodb_collection_prefix") or "")
+        ctx: dict[str, Any] = {
+            "world_id": active.get("id"),
+            "mongodb_collection_prefix": mongo_prefix,
+            "qdrant_collection": str(active.get("qdrant_collection") or "monitor_memories"),
+            "minio_prefix": str(active.get("minio_prefix") or ""),
+        }
+        get_mongodb_client().set_collection_prefix(mongo_prefix)
+        self.world_context = ctx
+        return ctx
 
     def _node_name(self) -> str:
         return normalize_node_name(self.agent_type)
@@ -134,10 +164,39 @@ class BaseAgent(ABC):
                     max_tokens=max_tokens,
                 )
             except Exception as exc:
+                # The model's answer is often one repair away from usable: a
+                # JSON string where an array belongs, a stray enum value. A
+                # table lookup must answer rather than fail, so try the
+                # lenient recovery before anything else.
+                from monitor_agents.lenient_parsing import recover_instructor_failure
+
+                recovered = recover_instructor_failure(exc, response_model)
+                if recovered is not None:
+                    return recovered
+
                 # A provider with a broken credential/quota should not take the
-                # whole agent down when a working default provider exists.
+                # whole agent down when a working default provider exists. Nor
+                # should a model that cannot produce the requested structure:
+                # at the table, "give me a complication" has to answer, so a
+                # model that keeps writing its schema back gets a stronger one.
                 info = classify_llm_error(exc)
-                if info.error_class in (LLMErrorClass.AUTH, LLMErrorClass.QUOTA):
+                # A *model-output* validation failure (the answers came back
+                # and none of them parsed) is a model capability problem, not
+                # a request problem — a stronger model may answer it. A
+                # request that is itself invalid will fail on every provider,
+                # so it is not retried elsewhere.
+                model_output_problem = info.error_class is LLMErrorClass.VALIDATION and bool(
+                    getattr(exc, "failed_attempts", None)
+                )
+                unanswerable = (
+                    info.error_class
+                    in (
+                        LLMErrorClass.AUTH,
+                        LLMErrorClass.QUOTA,
+                    )
+                    or model_output_problem
+                )
+                if unanswerable:
                     fallback = await registry.default_client()
                     if fallback is not None and fallback.model != client.model:
                         logger.warning(
@@ -173,6 +232,11 @@ class BaseAgent(ABC):
 
         Raises:
             PermissionError: If agent lacks authority for this tool.
+            OwnerViolationError: If a guarded write targets a resource the
+                acting owner does not own (typed tenancy refusal — the
+                data-layer server re-raises it instead of returning an
+                error string; every other tool failure still arrives as an
+                "Error executing tool: ..." string, unchanged).
         """
         # Surface MCP tool invocations to the client as tool_call /
         # tool_result WS events. Each call gets a fresh id so the result
@@ -186,7 +250,8 @@ class BaseAgent(ABC):
 
         call_id = str(_uuid.uuid4())
         cb = stream_callback_var.get()
-        full_args = {**arguments, "agent_type": self.agent_type, "agent_id": self.agent_id}
+        raw_full_args = {**arguments, "agent_type": self.agent_type, "agent_id": self.agent_id}
+        full_args = json.loads(json.dumps(raw_full_args))
         if cb is not None:
             try:
                 loop = asyncio.get_running_loop()
@@ -265,6 +330,10 @@ class BaseAgent(ABC):
                 return result
 
             stripped = result.strip()
+            if stripped.startswith("Authorization error:"):
+                raise PermissionError(stripped)
+            if stripped.startswith("Validation error:"):
+                raise ValueError(stripped)
             if stripped:
                 should_parse = (
                     stripped[0] in '[{"'

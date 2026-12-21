@@ -12,6 +12,7 @@ export const FORGE_KEYS = {
   assets: (opts?: { source_id?: string; universe_id?: string; asset_type?: string; limit?: number; offset?: number }) =>
     ["forge-assets", opts] as const,
   proposals: (packId: string) => ["forge-proposals", packId] as const,
+  heldClaims: (jobId: string) => ["forge-held-claims", jobId] as const,
   promptCollections: (params?: { category?: string; system_id?: string; universe_id?: string }) =>
     ["forge-prompt-collections", params ?? {}] as const,
   promptCollection: (id: string) => ["forge-prompt-collection", id] as const,
@@ -25,6 +26,7 @@ export const PLAY_KEYS = {
   universes: (multiverseId?: string) => ["play-universes", multiverseId] as const,
   characters: (systemId?: string) => ["play-characters", systemId] as const,
   personas: ["play-personas"] as const,
+  characterTemplates: ["play-character-templates"] as const,
   recap: (sessionId: string) => ["session-recap", sessionId] as const,
 };
 
@@ -40,10 +42,10 @@ export const ENTITY_KEYS = {
   systems: ["systems"] as const,
   system: (id: string) => ["system", id] as const,
   systemDetail: (id: string) => ["system-detail", id] as const,
-  npcs: (params?: any) => ["npcs", params] as const,
+  npcs: (params?: unknown) => ["npcs", params] as const,
   npc: (id: string) => ["npc", id] as const,
   characters: (systemId?: string) => ["play-characters", systemId] as const,
-  standaloneCharacters: (params?: any) => ["standalone-characters", params] as const,
+  standaloneCharacters: (params?: unknown) => ["standalone-characters", params] as const,
   standaloneCharacter: (id: string) => ["standalone-character", id] as const,
   characterMemories: (id: string) => ["character-memories", id] as const,
   characterConversations: (id: string) => ["character-conversations", id] as const,

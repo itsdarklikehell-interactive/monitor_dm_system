@@ -14,6 +14,8 @@ Flow: init_story → [scene_loop per scene] → finalize_story
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -22,9 +24,12 @@ from uuid import UUID
 from langgraph.checkpoint.mongodb import MongoDBSaver
 from langgraph.graph import END, StateGraph
 from monitor_data.config import settings
+from monitor_data.schemas.roleplay_errors import RoleplayErrorCategory, RoleplayErrorSource
+from monitor_data.tenancy import owner_scoped
 from pydantic import BaseModel, Field
 
 from monitor_agents.agent_factory import get_agent_factory
+from monitor_agents.services.roleplay_error_recorder import RoleplayErrorRecorder
 from monitor_agents.utils.db_readers import (
     mongodb_create_scene,
     mongodb_create_story_outline,
@@ -34,6 +39,14 @@ from monitor_agents.utils.db_readers import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The data-layer server reports a refused or failed tool as text.
+_TOOL_ERROR_PREFIXES = ("Authorization error:", "Validation error:", "Error executing tool:")
+
+
+class AgendaTickError(RuntimeError):
+    """The NPC agenda tick did not go through."""
+
 
 # =============================================================================
 # STATE SCHEMA
@@ -45,11 +58,21 @@ class StoryState(BaseModel):
 
     story_id: UUID
     universe_id: UUID
+    # Acting owner (multi-tenancy), carried on state so nested loops and
+    # tool calls can forward it explicitly (monitor_data.tenancy).
+    owner_id: str | None = None
 
     # Temporal tracking
     in_game_time: datetime = Field(
         default_factory=lambda: datetime(1000, 1, 1, 12, 0, tzinfo=UTC),
         description="The current absolute time within the fictional world.",
+    )
+    in_game_time_source: str | None = Field(
+        default=None,
+        description=(
+            "Where the in-game time came from ('story', 'world_seed', 'model', 'fallback'). "
+            "None means the story has not been given a time yet."
+        ),
     )
     world_ticks: int = Field(default=0, description="Total number of regional/global simulation steps.")
     last_scene_duration_minutes: int = Field(default=0, description="Minutes passed in the last scene.")
@@ -71,6 +94,27 @@ class StoryState(BaseModel):
     scenes: list[UUID] = Field(default_factory=list)
     current_scene_id: UUID | None = None
     scenes_completed: int = 0
+    # How many scenes the arc runs before it resolves. This is an upper
+    # bound on the campaign's length, not the thing that drives the arc:
+    # the arc moves when the ledger says it moved.
+    scene_budget: int = Field(
+        default=5,
+        ge=3,
+        description="Maximum number of scenes in the story arc before it resolves.",
+    )
+
+    # The story's ledger: one entry per finished scene, oldest first. It is
+    # the campaign's memory and the input the arc is judged from.
+    ledger_entries: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Ledger entries, one per finished scene, oldest first.",
+    )
+    # What the world did between scenes (NPC agenda moves). The next scene's
+    # hook may pick these up.
+    world_moves: list[str] = Field(
+        default_factory=list,
+        description="Off-screen moves the world made since the last scene ended.",
+    )
 
     # Flow control
     story_complete: bool = False
@@ -336,6 +380,115 @@ async def _create_scene(
     return scene_id  # type: ignore[return-value]
 
 
+async def _tick_npc_agendas(universe_id: UUID) -> list[str]:
+    """Advance the off-screen NPC agendas of one universe.
+
+    ``neo4j_tick_agendas`` is a shared Neo4j write tool: the authority matrix
+    in ``monitor_data.middleware.auth`` names ``StoryLoop`` among the agents
+    allowed to call it, so the tick goes through the data-layer server — the
+    same client every other tool call in this layer uses — under the story
+    loop's own identity.
+
+    Args:
+        universe_id: The universe whose NPCs move on.
+
+    Returns:
+        The agenda moves the tool reported.
+
+    Raises:
+        AgendaTickError: The tool reported an authorization, validation or
+            execution error, or answered with something other than a list of
+            moves.
+    """
+    from monitor_data.server import call_tool as server_call_tool
+
+    contents = await server_call_tool(
+        "neo4j_tick_agendas",
+        {"universe_id": str(universe_id), "agent_type": "StoryLoop"},
+    )
+    if not contents:
+        raise AgendaTickError("neo4j_tick_agendas returned no result")
+
+    text = contents[0].text
+    if text.startswith(_TOOL_ERROR_PREFIXES):
+        raise AgendaTickError(f"neo4j_tick_agendas failed: {text}")
+
+    try:
+        moves = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise AgendaTickError(f"neo4j_tick_agendas answered with no JSON: {text}") from exc
+
+    if not isinstance(moves, list):
+        raise AgendaTickError(f"neo4j_tick_agendas answered with {type(moves).__name__}, not a list of moves")
+    return [str(move) for move in moves]
+
+
+async def _read_scene_turns(scene_id: UUID, limit: int = 100) -> list[dict[str, Any]]:
+    """Read the turns of a scene from MongoDB, oldest first.
+
+    A scene with no readable transcript yields an empty list: the ledger
+    still gets an entry, it just has nothing to summarise.
+    """
+    from monitor_data.tools.mongodb_tools.scenes import mongodb_get_recent_turns
+
+    try:
+        turns = await run_sync_read(mongodb_get_recent_turns, scene_id, limit)  # type: ignore[var-annotated]
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _read_scene_turns)
+        logger.warning("Could not read the turns of scene %s: %s", scene_id, exc)
+        return []
+    if not isinstance(turns, list):
+        return []
+    return [turn for turn in turns if isinstance(turn, dict)]
+
+
+# The documented bounds of one scene's experience award (P-21): a small
+# bounded range the model's judgment is clamped into.
+_XP_AWARD_MIN = 1
+_XP_AWARD_MAX = 10
+
+
+async def _judge_scene_xp(ledger_entry: dict[str, Any]) -> tuple[int, str]:
+    """How much experience the finished scene is worth (P-21).
+
+    A typed LIGHT-tier model judgment (``StoryXpAwardSignature``) over the
+    scene's own ledger entry — what happened, what it changed, where the arc
+    stood — never a formula over length, turns and counters (the
+    de-heuristic principle). The award is clamped to its documented bounds
+    (1..10) and only ever offered: nothing is applied until the player
+    chooses an upgrade.
+
+    A failure is recorded (RoleplayErrorRecorder) and falls back to the
+    minimum award, so the offer still reaches the player.
+    """
+    from monitor_agents.story.story import StoryXpAwardModule
+
+    module = StoryXpAwardModule()
+
+    def _judge() -> Any:
+        return module.forward(ledger_entry=json.dumps(ledger_entry, default=str))
+
+    try:
+        prediction = await asyncio.to_thread(_judge)
+    except Exception as exc:  # noqa: BLE001  # reason: recorded below, the offer still reaches the player (in _judge_scene_xp)
+        logger.warning("Could not judge the XP of the scene: %s", exc)
+        await RoleplayErrorRecorder.record(
+            source=RoleplayErrorSource.STORY_LOOP,
+            category=RoleplayErrorCategory.LLM,
+            message=f"scene_xp_judgement_failed: {exc}",
+            fatal=False,
+        )
+        return _XP_AWARD_MIN, "the scene happened; the model could not judge its worth"
+
+    raw = getattr(prediction, "xp_award", _XP_AWARD_MIN)
+    try:
+        award = int(raw)
+    except (TypeError, ValueError):
+        award = _XP_AWARD_MIN
+    award = max(_XP_AWARD_MIN, min(_XP_AWARD_MAX, award))
+    reason = str(getattr(prediction, "reason", "") or "").strip()
+    return award, reason
+
+
 # =============================================================================
 # PUBLIC API
 # =============================================================================
@@ -344,11 +497,15 @@ async def _create_scene(
 class StoryLoop:
     """Manages the campaign-level state machine for a story arc."""
 
-    def __init__(self, story_id: UUID, universe_id: UUID) -> None:
+    def __init__(self, story_id: UUID, universe_id: UUID, owner_id: str | UUID | None = None) -> None:
         self.story_id = story_id
         self.universe_id = universe_id
+        # Acting owner (multi-tenancy): bound around every state-changing call
+        # so write-tool ownership assertions see it (see monitor_data.tenancy).
+        self.owner_id = str(owner_id) if owner_id is not None else None
         self._graph = build_story_graph()
 
+    @owner_scoped
     async def start_or_resume(self) -> dict[str, Any]:
         """Start a new story or resume from checkpoint."""
         with MongoDBSaver.from_conn_string(settings.mongodb_uri) as checkpointer:
@@ -356,23 +513,61 @@ class StoryLoop:
             thread_id = f"story-{self.story_id}"
             config = {"configurable": {"thread_id": thread_id}}
 
+            # A story already under way keeps the state it checkpointed —
+            # re-running the graph here would reset it.
+            snapshot = await compiled.aget_state(config)  # type: ignore[arg-type]
+            if snapshot.values:
+                return dict(snapshot.values)
+
             initial = StoryState(
                 story_id=self.story_id,
                 universe_id=self.universe_id,
+                owner_id=self.owner_id,
             )
+            initial = await self._seed_in_game_time(initial)
             result = await compiled.ainvoke(initial.model_dump(), config=config)
             return result
+
+    async def load_checkpoint_state(self) -> dict[str, Any]:
+        """Read the story's persisted state without running the graph.
+
+        The story's state lives in the MongoDB checkpoint, so a backend
+        restart changes nothing the Narrator sees. This is the read-only
+        view of that checkpoint: it never bootstraps a story.
+        """
+        with MongoDBSaver.from_conn_string(settings.mongodb_uri) as checkpointer:
+            compiled = self._graph.compile(checkpointer=checkpointer)
+            thread_id = f"story-{self.story_id}"
+            config = {"configurable": {"thread_id": thread_id}}
+            snapshot = await compiled.aget_state(config)  # type: ignore[arg-type]
+            return dict(snapshot.values) if snapshot.values else {}
+
+    async def _seed_in_game_time(self, state: StoryState) -> StoryState:
+        """Give a story its in-game clock, once.
+
+        The clock comes from the world (the story's own date, the world seed
+        or a model estimate), not from a fixed year.
+        """
+        if state.in_game_time_source is not None:
+            return state
+        factory = get_agent_factory()
+        agent = factory.create_story_agent()
+        start_time, source = await agent.seed_in_game_time(state.universe_id, state.story_id)
+        return state.model_copy(update={"in_game_time": start_time, "in_game_time_source": source})
 
     async def plan_next_scene(self, state: StoryState) -> dict:
         """Thin wrapper for external callers to plan the next scene beat."""
         return await _plan_next_scene(state)
 
+    @owner_scoped
     async def advance(self, story_complete: bool = False) -> dict[str, Any]:
         """Advance the story state after a scene completes."""
         state = StoryState(
             story_id=self.story_id,
             universe_id=self.universe_id,
             story_complete=story_complete,
+            # The scene this call follows has been played.
+            scenes_completed=1,
         )
         if story_complete:
             await finalize_story(state)
@@ -382,7 +577,7 @@ class StoryLoop:
         try:
             world_update = await simulate_world_advance(state)
             state = state.model_copy(update=world_update)
-        except Exception:
+        except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in advance)
             logger.warning(
                 "Story world-advance failed for story %s",
                 self.story_id,
@@ -396,6 +591,7 @@ class StoryLoop:
             **transition_update,
         }
 
+    @owner_scoped
     async def complete_current_scene(
         self,
         scene_id: UUID,
@@ -404,7 +600,7 @@ class StoryLoop:
         """
         Mark the current scene as completed and advance the story graph.
 
-        Flow: run_scene → evaluate_arc → (transition/create_next | finalize_story)
+        Flow: run_scene → ledger → evaluate_arc → (transition/create_next | finalize_story)
 
         Called by the CLI/UI after SceneLoop.finalize() returns.  Creates the
         next scene (or finalizes the story) based on arc evaluation.
@@ -416,7 +612,9 @@ class StoryLoop:
         Returns:
             Updated StoryState dict.
         """
-        force_complete = bool((outcome or {}).get("scene_complete", False))
+        # A finished scene advances the story; the story itself ends when its
+        # arc resolves, or when the caller says so outright.
+        force_complete = bool((outcome or {}).get("story_complete", False))
         duration = int((outcome or {}).get("total_minutes_passed") or 0)
 
         with MongoDBSaver.from_conn_string(settings.mongodb_uri) as checkpointer:
@@ -424,74 +622,110 @@ class StoryLoop:
             thread_id = f"story-{self.story_id}"
             config = {"configurable": {"thread_id": thread_id}}
 
-            # Load current checkpoint state
-            try:
-                current = await compiled.aget_state(config)  # type: ignore[arg-type]
-                state_values = dict(current.values) if current.values else {}
-            except Exception:
-                state_values = {}
+            # Load current checkpoint state. A read failure must not pass for
+            # "no story yet" — that would silently restart the campaign and
+            # overwrite its checkpoint.
+            current = await compiled.aget_state(config)  # type: ignore[arg-type]
+            state_values = dict(current.values) if current.values else {}
 
-            # Build state with scene completion context
+            # Build state with scene completion context, keeping every other
+            # checkpointed field (in-game time, agreements, player pitch).
             previous_scenes = list(state_values.get("scenes", []))
             previous_history = list(state_values.get("scenes_history", []))
             previous_threads = list(state_values.get("active_threads", []))
             previous_completed = list(state_values.get("completed_threads", []))
+            previous_ledger = list(state_values.get("ledger_entries", []))
+            # A story that already resolved stays resolved.
+            story_complete = force_complete or bool(state_values.get("story_complete", False))
 
-            run_state = StoryState(
-                story_id=self.story_id,
-                universe_id=self.universe_id,
-                current_scene_id=scene_id,
-                story_complete=force_complete,
-                last_scene_duration_minutes=duration,
-                scenes=previous_scenes,
-                scenes_completed=state_values.get("scenes_completed", 0) + 1,
-                scenes_history=previous_history,
-                world_tone=state_values.get("world_tone", "dramatic"),
-                arc_label=state_values.get("arc_label", "rising_action"),
-                tension_score=float(state_values.get("tension_score", 0.3)),
-                active_threads=previous_threads,
-                completed_threads=previous_completed,
+            run_state = StoryState.model_validate(
+                {
+                    **state_values,
+                    "story_id": self.story_id,
+                    "universe_id": self.universe_id,
+                    "current_scene_id": scene_id,
+                    "story_complete": story_complete,
+                    "last_scene_duration_minutes": duration,
+                    "scenes": previous_scenes,
+                    "scenes_completed": state_values.get("scenes_completed", 0) + 1,
+                    "scenes_history": previous_history,
+                    "active_threads": previous_threads,
+                    "completed_threads": previous_completed,
+                    "ledger_entries": previous_ledger,
+                }
             )
 
-            if force_complete:
-                await finalize_story(run_state)
-                return {"story_complete": True, "completed_scene_id": scene_id}
+            # A story that has never been given a clock gets one now.
+            run_state = await self._seed_in_game_time(run_state)
 
-            # Step 1: Run world simulation
+            # Step 1: Run world simulation (advances the in-game clock)
+            scene_start_time = run_state.in_game_time
             world_update: dict[str, Any] = {}
             try:
                 world_update = await simulate_world_advance(run_state)
                 run_state = run_state.model_copy(update=world_update)
-            except Exception:
+            except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in complete_current_scene)
                 logger.warning(
                     "Story world-advance failed after scene %s",
                     scene_id,
                     exc_info=True,
                 )
+            scene_end_time = run_state.in_game_time
+            if scene_end_time <= scene_start_time:
+                scene_end_time = scene_start_time + timedelta(minutes=duration)
 
-            # Step 2: Evaluate arc
-            arc_update = await evaluate_arc(run_state)
-            run_state = run_state.model_copy(update=arc_update)
-
-            # P-22: NPC Agenda Tick — advance off-screen NPC agendas
+            # Step 2: NPC Agenda Tick (ST-1) — the world moves between scenes
             agenda_moves: list[str] = []
             try:
-                agenda_result = await self.call_tool(
-                    "neo4j_tick_agendas",
-                    {"universe_id": str(self.universe_id)},
+                agenda_moves = await _tick_npc_agendas(self.universe_id)
+            except AgendaTickError as exc:
+                # A failed tick must not cost the player their scene
+                # transition, but it must not vanish either: the error is
+                # recorded so it can be looked up afterwards.
+                await RoleplayErrorRecorder.record(
+                    source=RoleplayErrorSource.STORY_LOOP,
+                    category=RoleplayErrorCategory.NPC_AGENDA_TICK_FAILED,
+                    message=str(exc),
+                    universe_id=self.universe_id,
+                    story_id=self.story_id,
                 )
-                if isinstance(agenda_result, list):
-                    agenda_moves = agenda_result
-                elif isinstance(agenda_result, dict):
-                    agenda_moves = agenda_result.get("moves", [])
-                if agenda_moves:
-                    logger.info(
-                        "NPC agenda tick: %d moves for universe %s",
-                        len(agenda_moves),
-                        self.universe_id,
-                    )
-            except Exception:
-                logger.warning("NPC agenda tick failed", exc_info=True)
+            if agenda_moves:
+                logger.info(
+                    "NPC agenda tick: %d moves for universe %s",
+                    len(agenda_moves),
+                    self.universe_id,
+                )
+            run_state = run_state.model_copy(update={"world_moves": agenda_moves})
+
+            # Step 3: The ledger entry for the scene that just ended. It is
+            # written before the arc is judged, because the arc is judged
+            # from the ledger.
+            ledger_entry = await self._write_ledger_entry(
+                run_state,
+                scene_id=scene_id,
+                agenda_moves=agenda_moves,
+                start_time=scene_start_time,
+                end_time=scene_end_time,
+            )
+            if ledger_entry:
+                run_state = run_state.model_copy(update={"ledger_entries": [*run_state.ledger_entries, ledger_entry]})
+
+            if story_complete:
+                await finalize_story(run_state)
+                await compiled.aupdate_state(
+                    config,  # type: ignore[arg-type]
+                    run_state.model_dump(),
+                    as_node="init_story",
+                )
+                return {
+                    **run_state.model_dump(),
+                    "agenda_moves": agenda_moves,
+                    "completed_scene_id": scene_id,
+                }
+
+            # Step 4: Evaluate arc
+            arc_update = await evaluate_arc(run_state)
+            run_state = run_state.model_copy(update=arc_update)
 
             # P-21: Progression Phase
             # Trigger progression if we are in resolution phase or a downtime scene just ended
@@ -503,29 +737,75 @@ class StoryLoop:
                 pc_id = (outcome or {}).get("actor_id")
                 if pc_id:
                     prog_loop = ProgressionLoop(entity_id=UUID(str(pc_id)), universe_id=self.universe_id)
-                    # For now, we just start it and get the options.
-                    # Real implementation would wait for user selection.
-                    prog_res = await prog_loop.start(available_xp=5)  # Default 5 XP for now
-                    progression_update = {"progression_options": prog_res}
+                    # The XP is a model judgment over the scene's own ledger
+                    # entry (join task 8), and nothing is applied until the
+                    # player picks an upgrade.
+                    available_xp, xp_reason = await _judge_scene_xp(ledger_entry or {})
+                    prog_res = await prog_loop.start(available_xp=available_xp)
+                    progression_update = {
+                        "progression_options": prog_res,
+                        "available_xp": available_xp,
+                        "xp_reason": xp_reason,
+                        "progression_pending": True,
+                    }
 
             if arc_update.get("story_complete"):
                 await finalize_story(run_state)
+                await compiled.aupdate_state(
+                    config,  # type: ignore[arg-type]
+                    run_state.model_dump(),
+                    as_node="init_story",
+                )
                 return {
                     **run_state.model_dump(),
                     **progression_update,
+                    "agenda_moves": agenda_moves,
                     "completed_scene_id": scene_id,
                 }
 
-            # Step 3: Create next scene via transition
+            # Step 5: Create next scene via transition
             transition_update = await transition_scene(run_state)
+            checkpoint_state = {**run_state.model_dump(), **transition_update}
+            await compiled.aupdate_state(
+                config,  # type: ignore[arg-type]
+                checkpoint_state,
+                as_node="init_story",
+            )
             return {
-                **run_state.model_dump(),
-                **transition_update,
+                **checkpoint_state,
                 **progression_update,
                 "agenda_moves": agenda_moves,
                 "completed_scene_id": scene_id,
             }
 
+    async def _write_ledger_entry(
+        self,
+        state: StoryState,
+        *,
+        scene_id: UUID,
+        agenda_moves: list[str],
+        start_time: datetime,
+        end_time: datetime,
+    ) -> dict[str, Any]:
+        """Write the ledger entry for a scene that just ended.
+
+        The scene's transcript is read from MongoDB so the entry describes
+        what was actually played. A ledger that cannot be written is recorded
+        as an error and the campaign carries on without it.
+        """
+        factory = get_agent_factory()
+        agent = factory.create_story_agent()
+        turns = await _read_scene_turns(scene_id)
+        return await agent.write_ledger_entry(
+            state,
+            scene_id=scene_id,
+            scene_turns=turns,
+            agenda_moves=agenda_moves,
+            start_time=start_time,
+            end_time=end_time,
+        )
+
+    @owner_scoped
     async def create_flashback(
         self,
         purpose: str,
@@ -568,6 +848,7 @@ class StoryLoop:
             new_state = await compiled.aget_state(config)  # type: ignore[arg-type]
             return new_state.values
 
+    @owner_scoped
     async def finalize(self) -> dict[str, Any]:
         """Finalize the story — mark complete in Neo4j via CanonKeeper."""
         result = await self.advance(story_complete=True)
@@ -577,6 +858,7 @@ class StoryLoop:
     # P-6: Story completion (active -> completed -> archived)
     # ------------------------------------------------------------------
 
+    @owner_scoped
     async def complete_story(
         self,
         current_status: str = "active",
@@ -634,7 +916,7 @@ class StoryLoop:
         if include_recap:
             try:
                 result["recap"] = await build_story_recap(story_id=self.story_id, universe_id=self.universe_id)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # reason: intentional boundary: documented failure tolerance (in complete_story)
                 # Recap failure must not block story completion
                 logger.warning("Story recap failed for %s: %s", self.story_id, exc)
                 result["recap"] = {
@@ -646,6 +928,7 @@ class StoryLoop:
 
         return result
 
+    @owner_scoped
     async def archive_story(self, current_status: str = "completed") -> dict[str, Any]:
         """Archive a completed (or abandoned) story.
 
@@ -686,6 +969,7 @@ class StoryLoop:
             "new_status": StoryStatus.ARCHIVED.value,
         }
 
+    @owner_scoped
     async def abandon_story(self, current_status: str = "active") -> dict[str, Any]:
         """Abandon a story that's still active (or planned).
 
@@ -758,7 +1042,7 @@ async def build_story_recap(story_id: UUID, universe_id: UUID) -> dict[str, Any]
     try:
         filter_obj = SceneFilter(story_id=story_id, universe_id=universe_id, limit=100)
         scenes_response = await run_sync_read(mongodb_list_scenes, filter_obj)  # type: ignore[var-annotated]
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in build_story_recap)
         logger.warning("Failed to fetch scenes for recap: %s", exc)
         scenes_response = {}
 

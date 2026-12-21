@@ -1,6 +1,6 @@
 "use client";
 
-import { Brain, Images, MessageCircle, MoreVertical, Palette, Sparkles, Trash2, Upload } from "lucide-react";
+import { Brain, Images, MessageCircle, MoreVertical, Palette, Plus, Sparkles, Store, Trash2, Upload } from "lucide-react";
 import { useState } from "react";
 import { apiUrl } from "@/lib/api";
 import { useDismissRef } from "@/lib/useDismissRef";
@@ -17,6 +17,7 @@ export function CharacterCardGrid({
   onGeneratePortrait,
   onEditVisualIdentity,
   onVisualReferences,
+  onPublish,
   onDelete,
 }: {
   characters: StandaloneCharacter[];
@@ -24,6 +25,7 @@ export function CharacterCardGrid({
   onGeneratePortrait?: (c: StandaloneCharacter) => void;
   onEditVisualIdentity?: (c: StandaloneCharacter) => void;
   onVisualReferences?: (c: StandaloneCharacter) => void;
+  onPublish?: (c: StandaloneCharacter) => void;
   onDelete: (c: StandaloneCharacter) => void;
 }) {
   const [menuFor, setMenuFor] = useState<string | null>(null);
@@ -40,11 +42,15 @@ export function CharacterCardGrid({
         <div>
           <p className="text-base font-semibold text-slate-200">No characters yet</p>
           <p className="mt-1 text-sm text-slate-500 max-w-sm">
-            Import a SillyTavern card (JSON or PNG) to start chatting. Use the
+            Create a character with the
+            <span className="mx-1 inline-flex items-center gap-1 text-purple-300">
+              <Plus className="h-3 w-3" /> New character
+            </span>
+            button, or import a SillyTavern card (JSON, PNG or .charx) with
             <span className="mx-1 inline-flex items-center gap-1 text-purple-300">
               <Upload className="h-3 w-3" /> Import card
             </span>
-            button above.
+            above.
           </p>
         </div>
         <a
@@ -96,6 +102,17 @@ export function CharacterCardGrid({
 
           {menuFor === c.id && (
             <div className="absolute right-3 top-12 z-10 w-44 rounded-lg border border-white/10 bg-slate-900/95 py-1 shadow-xl">
+              {onPublish && (
+                <button
+                  onClick={() => {
+                    setMenuFor(null);
+                    onPublish(c);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-300 hover:bg-white/5"
+                >
+                  <Store className="h-3 w-3 text-cyan-300" /> Publish to marketplace
+                </button>
+              )}
               {onGeneratePortrait && (
                 <button
                   onClick={() => {
@@ -171,7 +188,7 @@ export function CharacterCardGrid({
           <div className="glass w-full max-w-sm space-y-4 rounded-2xl border border-red-500/20 p-6">
             <h2 className="text-sm font-semibold text-slate-100">Delete {confirmDelete.name}?</h2>
             <p className="text-xs text-slate-400">
-              This permanently removes {confirmDelete.name} and their memories. This can't be
+              This permanently removes {confirmDelete.name} and their memories. This can&apos;t be
               undone.
             </p>
             <div className="flex justify-end gap-2">

@@ -19,30 +19,11 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import {
-  AlertTriangle,
-  ArrowLeft,
-  ArrowRight,
-  Bot,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  Globe2,
-  Loader2,
-  Package,
-  Plus,
-  Sparkles,
-  XCircle,
-} from "lucide-react";
+import { AlertTriangle, ArrowLeft, ArrowRight, Bot, Check, CheckCircle2, ChevronDown, Globe2, Loader2, Package, Plus, Sparkles } from "lucide-react";
 import { ingestApi, universesApi } from "@/lib/api";
-import type {
-  KnowledgePack,
-  Multiverse,
-  PackApplySession,
-  PackConflict,
-  Universe,
-} from "@/lib/types";
+import type { Multiverse, PackConflict, Universe } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { PrepareStartAction } from "@/components/forge/PrepareStartAction";
 
 // ─── Step types ───────────────────────────────────────────────
 
@@ -65,14 +46,12 @@ const RESOLUTIONS: Array<{
 
 function ConflictCard({
   conflict,
-  index,
   resolution,
   customValue,
   onChange,
   onCustomChange,
 }: {
   conflict: PackConflict;
-  index: number;
   resolution: PackConflict["resolution"] | null;
   customValue: string;
   onChange: (r: PackConflict["resolution"]) => void;
@@ -234,7 +213,11 @@ function NewWorldStep({
   onDone,
 }: {
   packId: string;
-  onDone: (result: { world_name: string; universe_id: string }) => void;
+  onDone: (result: {
+    world_name: string;
+    universe_id: string;
+    can_prepare_starting_situation: boolean;
+  }) => void;
 }) {
   const [worldName, setWorldName]     = useState("");
   const [systemName, setSystemName]   = useState("");
@@ -246,14 +229,18 @@ function NewWorldStep({
         system_name: systemName || undefined,
       }),
     onSuccess: (res) => {
-      onDone({ world_name: worldName, universe_id: res.universe_id });
+      onDone({
+        world_name: worldName,
+        universe_id: res.universe_id,
+        can_prepare_starting_situation: Boolean(res.can_prepare_starting_situation),
+      });
     },
   });
 
   return (
     <div className="space-y-4">
       <p className="text-xs text-fg-muted">
-        A new Multiverse and Universe will be created from the pack's content.
+        A new Multiverse and Universe will be created from the pack&apos;s content.
       </p>
       <div className="space-y-3">
         <div>
@@ -515,7 +502,6 @@ function ConflictsStep({
           <ConflictCard
             key={i}
             conflict={c}
-            index={i}
             resolution={resolutions[i]?.resolution ?? null}
             customValue={resolutions[i]?.customValue ?? ""}
             onChange={r => setResolutions(prev => ({ ...prev, [i]: { ...prev[i], resolution: r } }))}
@@ -567,8 +553,12 @@ function ApplyPackPageContent() {
   const [target, setTarget]     = useState<Target | null>(null);
   const [universeId, setUniverseId]   = useState("");
   const [conflicts, setConflicts]     = useState<PackConflict[]>([]);
-  const [autoCommitLlm, setAutoCommitLlm] = useState(false);
-  const [doneInfo, setDoneInfo] = useState<{ message: string; universe_id?: string } | null>(null);
+  const [autoCommitLlm] = useState(false);
+  const [doneInfo, setDoneInfo] = useState<{
+    message: string;
+    universe_id?: string;
+    can_prepare_starting_situation?: boolean;
+  } | null>(null);
 
   const { data: pack } = useQuery({
     queryKey: ["pack", packId],
@@ -581,7 +571,6 @@ function ApplyPackPageContent() {
     ? ["target", "new-confirm", "done"]
     : ["target", "existing-pick", ...(conflicts.length > 0 ? ["conflicts" as Step] : []), "done"];
 
-  const stepIndex = steps.indexOf(step);
 
   return (
     <div className="max-w-2xl mx-auto p-6 space-y-6">
@@ -630,10 +619,11 @@ function ApplyPackPageContent() {
             <motion.div key="new-confirm" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
               <NewWorldStep
                 packId={packId}
-                onDone={({ world_name, universe_id }) => {
+                onDone={({ world_name, universe_id, can_prepare_starting_situation }) => {
                   setDoneInfo({
                     message: `"${world_name}" was created successfully.`,
                     universe_id,
+                    can_prepare_starting_situation,
                   });
                   setStep("done");
                 }}
@@ -683,6 +673,9 @@ function ApplyPackPageContent() {
             >
               <CheckCircle2 className="h-10 w-10 text-emerald-400" />
               <p className="text-sm text-fg-primary text-center">{doneInfo.message}</p>
+              {doneInfo.can_prepare_starting_situation && doneInfo.universe_id && (
+                <PrepareStartAction packId={packId} universeId={doneInfo.universe_id} />
+              )}
               <div className="flex gap-3">
                 <button className="btn-ghost" onClick={() => router.push("/forge/packs")}>
                   Back to Packs

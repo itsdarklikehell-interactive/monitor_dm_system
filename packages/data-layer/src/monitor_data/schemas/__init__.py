@@ -63,6 +63,13 @@ from monitor_data.schemas.change_log import (
     ChangeSubjectType,
     ChangeType,
 )
+from monitor_data.schemas.character_templates import (
+    CharacterTemplateCreate,
+    CharacterTemplateFilter,
+    CharacterTemplateListResponse,
+    CharacterTemplateResponse,
+    CharacterTemplateUpdate,
+)
 from monitor_data.schemas.character_sheets import (
     ApplyXPRequest,
     CharacterSheetCreate,
@@ -177,6 +184,13 @@ from monitor_data.schemas.generated_narratives import (
 from monitor_data.schemas.gm_notes import (
     GmNoteResponse,
     GmNoteUpsert,
+)
+from monitor_data.schemas.gm_prep import (
+    GmPrepBundleResponse,
+    GmPrepBundleUpsert,
+    GmPrepLocation,
+    GmPrepNpc,
+    GmPrepThread,
 )
 from monitor_data.schemas.ingestion_delta import (
     DeltaCategory,
@@ -575,6 +589,12 @@ __all__ = [
     "SnippetResponse",
     "SnippetFilter",
     "SnippetListResponse",
+    # Character template schemas (G-6)
+    "CharacterTemplateCreate",
+    "CharacterTemplateUpdate",
+    "CharacterTemplateResponse",
+    "CharacterTemplateFilter",
+    "CharacterTemplateListResponse",
     # Character sheet schemas
     "SheetHistoryEntry",
     "CharacterSheetCreate",
@@ -782,6 +802,20 @@ from monitor_data.schemas.gm_profiles import (
     GMProfileResponse,
     GMProfileUpdate,
 )
+from monitor_data.schemas.world_clock import (
+    ClockAdvanceRecord,
+    DeadlineStatus,
+    OffScreenSummaryRecord,
+    WorldClockAdvance,
+    WorldClockAdvanceResult,
+    WorldClockDeadline,
+    WorldClockDeadlineUpsert,
+    WorldClockDeadlineView,
+    WorldClockQuery,
+    WorldClockResponse,
+    deadline_status,
+    parse_time_delta,
+)
 
 __all__ += [
     "AppendConversationTurn",
@@ -803,6 +837,26 @@ __all__ += [
     # GM Notes (P2.3)
     "GmNoteUpsert",
     "GmNoteResponse",
+    "GmPrepBundleResponse",
+    "GmPrepBundleUpsert",
+    "GmPrepLocation",
+    "GmPrepNpc",
+    "GmPrepThread",
+]
+__all__ += [
+    # World clock (CF-11 Advance World Time)
+    "ClockAdvanceRecord",
+    "DeadlineStatus",
+    "OffScreenSummaryRecord",
+    "WorldClockAdvance",
+    "WorldClockAdvanceResult",
+    "WorldClockDeadline",
+    "WorldClockDeadlineUpsert",
+    "WorldClockDeadlineView",
+    "WorldClockQuery",
+    "WorldClockResponse",
+    "deadline_status",
+    "parse_time_delta",
 ]
 __all__ += [
     "RoleplayError",

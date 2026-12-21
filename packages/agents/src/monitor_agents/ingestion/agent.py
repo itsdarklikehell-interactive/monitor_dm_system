@@ -69,7 +69,7 @@ import os
 import traceback
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import UUID
 
 from monitor_data.db.minio import get_minio_client
@@ -97,13 +97,14 @@ from monitor_data.tools.mongodb_tools import (
     mongodb_create_ingestion_job,
     mongodb_find_document_by_content_hash,
     mongodb_find_document_by_filename,
+    mongodb_get_document,
     mongodb_get_ingestion_job,
     mongodb_update_document,
     mongodb_update_ingestion_job,
 )
 from monitor_data.tools.neo4j_tools import neo4j_create_source
 
-from monitor_agents.analyzer import Analyzer
+from monitor_agents.analyzer import AnalysisCancelledError, Analyzer
 from monitor_agents.base import BaseAgent
 from monitor_agents.indexer.agent import Indexer
 from monitor_agents.llm_errors import LLMErrorClass, classify_llm_error
@@ -114,10 +115,55 @@ logger = logging.getLogger(__name__)
 # Override via environment variable MONITOR_MAX_INGEST_FILE_BYTES.
 _MAX_FILE_SIZE_BYTES: int = int(os.environ.get("MONITOR_MAX_INGEST_FILE_BYTES", str(200 * 1024 * 1024)))
 
-# Per-stage timeout for the analyzer (default 30 min). Generous enough not to
-# false-fail a large rulebook, but tighter than the 45-min whole-job timeout so
-# a wedged provider fails the analyze stage with a clear message first.
+# Per-stage timeout for the analyzer (default 180 min), for callers with no job
+# timeout. Callers that have one pass `analyze_timeout_for_job`, so a wedged provider
+# fails this stage with a clear message before the job timeout hides the reason.
 _ANALYZE_STAGE_TIMEOUT_SECS: int = int(os.environ.get("MONITOR_ANALYZE_TIMEOUT", str(180 * 60)))
+_ANALYZE_JOB_MARGIN_SECS = 5 * 60
+_MIN_ANALYZE_TIMEOUT_SECS = 60
+# I-17 task 15: with an estimate of the calls the analysis will make, the limit
+# scales as estimated_calls × MONITOR_ANALYZE_SECONDS_PER_CALL but never drops
+# below the 40-minute floor, and never runs past the job's own limit.
+_ANALYZE_TIMEOUT_FLOOR_SECS: int = int(os.environ.get("MONITOR_ANALYZE_TIMEOUT_FLOOR", str(40 * 60)))
+_ANALYZE_SECONDS_PER_CALL: float = float(os.environ.get("MONITOR_ANALYZE_SECONDS_PER_CALL", "6"))
+
+
+def analyze_timeout_for_job(job_timeout_seconds: int, estimated_calls: int | None = None) -> int:
+    """Set the analyzer's limit inside a job's limit, leaving time to report the failure.
+
+    Without an estimate the stage default applies (``MONITOR_ANALYZE_TIMEOUT``,
+    capped to the job's limit) — the pre-phase behaviour. With an estimate the
+    limit scales with it (``estimated_calls × MONITOR_ANALYZE_SECONDS_PER_CALL``)
+    with a 40-minute floor (``MONITOR_ANALYZE_TIMEOUT_FLOOR``), still capped
+    inside the job so a timeout can be reported as a resumable pause before the
+    job's own deadline hits. The two scaling settings are read per call, so an
+    operator (or a test) can change them without a restart.
+    """
+    floor_secs = int(os.environ.get("MONITOR_ANALYZE_TIMEOUT_FLOOR", str(_ANALYZE_TIMEOUT_FLOOR_SECS)))
+    seconds_per_call = float(os.environ.get("MONITOR_ANALYZE_SECONDS_PER_CALL", str(_ANALYZE_SECONDS_PER_CALL)))
+    inside_job = max(job_timeout_seconds - _ANALYZE_JOB_MARGIN_SECS, _MIN_ANALYZE_TIMEOUT_SECS)
+    if estimated_calls is None:
+        return min(_ANALYZE_STAGE_TIMEOUT_SECS, inside_job)
+    scaled = int(estimated_calls * seconds_per_call)
+    return min(max(scaled, floor_secs), inside_job)
+
+
+async def _delete_source_chunks(source_id: UUID) -> None:
+    """Clear a source's chunks before indexing it again, so old and new never mix."""
+    from monitor_data.db.qdrant import get_qdrant_client
+    from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+    try:
+        await (
+            get_qdrant_client()
+            .get_client()
+            .delete(
+                collection_name="snippets",
+                points_selector=Filter(must=[FieldCondition(key="source_id", match=MatchValue(value=str(source_id)))]),
+            )
+        )
+    except Exception as exc:  # noqa: BLE001  # reason: indexing can continue; stale chunks are logged, not fatal
+        logger.warning("Could not clear old chunks for source %s: %s", source_id, exc)
 
 
 async def _is_job_cancelled(job_id: UUID) -> bool:
@@ -134,7 +180,7 @@ async def _is_job_cancelled(job_id: UUID) -> bool:
             logger.info("Job %s detected as cancelled — stopping pipeline", job_id)
             return True
         return False
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in _is_job_cancelled)
         logger.warning("Job cancellation check failed for %s (will continue): %s", job_id, exc)
         return False
 
@@ -241,6 +287,11 @@ class IngestionPipeline(BaseAgent):
         content_type: str | None = None,
         reuse_source_id: UUID | None = None,
         reuse_doc_id: UUID | None = None,
+        on_job_created: Callable[[UUID], None] | None = None,
+        analyze_timeout_seconds: int | None = None,
+        resume_job_id: UUID | None = None,
+        story_id: UUID | None = None,
+        owner_id: str | None = None,
     ) -> IngestionJobResponse:
         """
         Ingest a raw file through the full pipeline.
@@ -264,6 +315,13 @@ class IngestionPipeline(BaseAgent):
             multiverse_id: Optional multiverse for auto-applying the KnowledgePack.
             auto_apply:    If True, immediately creates ProposedChanges from the pack.
             content_type:  MIME type override (auto-detected from filename if None).
+            on_job_created: Called with the persisted job ID as soon as it is created.
+            analyze_timeout_seconds: Per-stage analysis limit (analyze_timeout_for_job).
+            resume_job_id: Re-run the analysis on this existing job instead of
+                creating a new one (I-17 task 14). The job's saved batches are
+                reused, so a resumed run repeats no call that already succeeded.
+            owner_id: The uploading user. The document and job are stored as
+                theirs, and only their own documents count as duplicates.
 
         Returns:
             IngestionJobResponse tracking pipeline progress.
@@ -299,17 +357,31 @@ class IngestionPipeline(BaseAgent):
         # (INGESTION_PIPELINE_AUDIT.md Finding 7).
         content_hash = hashlib.sha256(file_bytes).hexdigest()
 
-        existing_doc = await asyncio.to_thread(
-            mongodb_find_document_by_filename,
-            filename,
-            universe_id,
-        )
-        reusing_existing_doc = (
-            existing_doc is not None
-            and reuse_doc_id is not None
-            and existing_doc.doc_id == reuse_doc_id
-            and (reuse_source_id is None or existing_doc.source_id == reuse_source_id)
-        )
+        resumed_job: IngestionJobResponse | None = None
+        if resume_job_id is not None:
+            # I-17 task 14: a resume reuses the same job row and document, so
+            # the Analyzer picks up every batch this job already saved.
+            resumed_job = await asyncio.to_thread(mongodb_get_ingestion_job, resume_job_id)
+            if resumed_job is None:
+                raise ValueError(f"Cannot resume unknown job {resume_job_id}")
+            existing_doc = await asyncio.to_thread(mongodb_get_document, resumed_job.doc_id)
+            if existing_doc is None:
+                raise ValueError("Cannot resume: the source document record no longer exists")
+            reuse_source_id = resumed_job.source_id
+            reuse_doc_id = resumed_job.doc_id
+            reusing_existing_doc = True
+        else:
+            existing_doc = await asyncio.to_thread(
+                mongodb_find_document_by_filename,
+                filename,
+                universe_id,
+            )
+            reusing_existing_doc = (
+                existing_doc is not None
+                and reuse_doc_id is not None
+                and existing_doc.doc_id == reuse_doc_id
+                and (reuse_source_id is None or existing_doc.source_id == reuse_source_id)
+            )
 
         duplicate_reason: str | None = None
         if (
@@ -320,8 +392,10 @@ class IngestionPipeline(BaseAgent):
             duplicate_reason = "A document with this filename already exists."
         elif not reusing_existing_doc:
             try:
-                existing_by_hash = await asyncio.to_thread(mongodb_find_document_by_content_hash, content_hash)
-            except Exception as exc:
+                existing_by_hash = await asyncio.to_thread(
+                    mongodb_find_document_by_content_hash, content_hash, owner_id
+                )
+            except Exception as exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in ingest_file)
                 logger.warning("Content-hash duplicate check failed (will continue): %s", exc)
                 existing_by_hash = None
             if existing_by_hash is not None and existing_by_hash.extraction_status != ExtractionStatus.FAILED:
@@ -340,8 +414,12 @@ class IngestionPipeline(BaseAgent):
                     doc_id=existing_doc.doc_id,  # type: ignore[union-attr]
                     source_title=source_title,
                     processing_checklist=selected_layers,
+                    story_id=story_id,
+                    owner_id=owner_id,
                 ),
             )
+            if on_job_created is not None:
+                on_job_created(job.job_id)
             return await asyncio.to_thread(
                 mongodb_update_ingestion_job,
                 job.job_id,
@@ -405,6 +483,7 @@ class IngestionPipeline(BaseAgent):
                     object_key=object_key,
                     file_size_bytes=len(file_bytes),
                     content_hash=content_hash,
+                    owner_id=owner_id,
                 )
                 existing_snippet_count = 0
 
@@ -422,36 +501,63 @@ class IngestionPipeline(BaseAgent):
                 ),
             )
 
-            job = await asyncio.to_thread(
-                mongodb_create_ingestion_job,
-                IngestionJobCreate(
-                    universe_id=universe_id,
-                    source_id=source_id,
-                    doc_id=doc_id,
-                    source_title=source_title,
-                    processing_checklist=selected_layers,
-                ),
-            )
-            job_id = job.job_id
-            await asyncio.to_thread(
-                mongodb_update_ingestion_job,
-                job_id,
-                IngestionJobUpdate(
-                    current_stage=IngestionStage.UPLOAD,
-                    progress=0.05,
-                    snippet_count=None,
-                    entities_extracted=None,
-                    axioms_extracted=None,
-                    proposals_generated=None,
-                    proposals_accepted=None,
-                    proposals_rejected=None,
-                    activity_log=[
-                        f"Created source record for '{source_title}'",
-                        f"Stored file '{filename}' in object storage",
-                        f"Checklist: {', '.join(selected_layers)}",
-                    ],
-                ),
-            )
+            if resumed_job is not None:
+                # Resume (I-17 task 14): same job row, counters reset, analysis
+                # re-runs and reuses the batches already saved for this document.
+                job_id = resumed_job.job_id
+                if on_job_created is not None:
+                    on_job_created(job_id)
+                await asyncio.to_thread(
+                    mongodb_update_ingestion_job,
+                    job_id,
+                    IngestionJobUpdate(
+                        status=IngestionStatus.RUNNING,
+                        current_stage=IngestionStage.UPLOAD,
+                        progress=0.05,
+                        processing_checklist=selected_layers,
+                        last_error=None,
+                        partial=False,
+                        failed_sections=[],
+                        activity_log=[
+                            f"Resuming analysis for '{source_title}' — batches saved by the earlier run will be reused"
+                        ],
+                    ),
+                )
+            else:
+                job = await asyncio.to_thread(
+                    mongodb_create_ingestion_job,
+                    IngestionJobCreate(
+                        universe_id=universe_id,
+                        source_id=source_id,
+                        doc_id=doc_id,
+                        source_title=source_title,
+                        processing_checklist=selected_layers,
+                        story_id=story_id,
+                        owner_id=owner_id,
+                    ),
+                )
+                job_id = job.job_id
+                if on_job_created is not None:
+                    on_job_created(job_id)
+                await asyncio.to_thread(
+                    mongodb_update_ingestion_job,
+                    job_id,
+                    IngestionJobUpdate(
+                        current_stage=IngestionStage.UPLOAD,
+                        progress=0.05,
+                        snippet_count=None,
+                        entities_extracted=None,
+                        axioms_extracted=None,
+                        proposals_generated=None,
+                        proposals_accepted=None,
+                        proposals_rejected=None,
+                        activity_log=[
+                            f"Created source record for '{source_title}'",
+                            f"Stored file '{filename}' in object storage",
+                            f"Checklist: {', '.join(selected_layers)}",
+                        ],
+                    ),
+                )
 
             # ── Stage 5: Index (Indexer) ─────────────────────────────
             if _preserve_snippets:
@@ -497,6 +603,9 @@ class IngestionPipeline(BaseAgent):
             else:
                 if await _is_job_cancelled(job_id):
                     raise RuntimeError("Job was cancelled before indexing started")
+                if reusing_existing_doc:
+                    # A retry after a failed index can leave chunks with other IDs behind.
+                    await _delete_source_chunks(source_id)
                 await asyncio.to_thread(
                     mongodb_update_ingestion_job,
                     job_id,
@@ -522,7 +631,9 @@ class IngestionPipeline(BaseAgent):
                         "universe_id": str(universe_id),
                         "source_id": str(source_id),
                         "doc_id": str(doc_id),
+                        "source_document_id": str(doc_id),
                         "job_id": str(job_id),
+                        "ingestion_job_id": str(job_id),
                     },
                 )
                 snippet_count = _extract_snippet_count(index_result)
@@ -563,6 +674,7 @@ class IngestionPipeline(BaseAgent):
             # Per-stage guard: the analyzer fans out many LLM calls; a wedged
             # provider should fail *this stage* with a clear message rather than
             # silently riding the 45-minute whole-job timeout.
+            analyze_timeout = analyze_timeout_seconds or _ANALYZE_STAGE_TIMEOUT_SECS
             try:
                 analysis_result = await asyncio.wait_for(
                     self._analyzer.analyze(
@@ -576,13 +688,33 @@ class IngestionPipeline(BaseAgent):
                         analysis_layers=selected_layers,
                         auto_apply=auto_apply,
                     ),
-                    timeout=_ANALYZE_STAGE_TIMEOUT_SECS,
+                    timeout=analyze_timeout,
                 )
-            except TimeoutError as exc:
-                raise RuntimeError(
-                    f"Analysis stage timed out after {_ANALYZE_STAGE_TIMEOUT_SECS // 60} "
-                    "minutes — the LLM provider may be unreachable or overloaded."
-                ) from exc
+            except AnalysisCancelledError:
+                # The job was cancelled between batches; the cancel endpoint
+                # already owns the status, so do not overwrite it (I-17).
+                logger.info("Analysis stopped early: job %s was cancelled", job_id)
+                current = await asyncio.to_thread(mongodb_get_ingestion_job, job_id)
+                if current is None:
+                    raise
+                return current
+            except TimeoutError:
+                # I-17 task 15: a timeout pauses the job as resumable; it does
+                # not cancel it. The batches already saved make the resume cheap.
+                pause_message = (
+                    f"Analysis paused after {analyze_timeout // 60} minutes — "
+                    "resume to continue; batches already saved are reused"
+                )
+                logger.warning("Analysis stage timed out (job=%s): pausing as resumable", job_id)
+                return await asyncio.to_thread(
+                    mongodb_update_ingestion_job,
+                    job_id,
+                    IngestionJobUpdate(
+                        status=IngestionStatus.PAUSED,
+                        warnings=[pause_message],
+                        activity_log=[pause_message],
+                    ),
+                )
 
             final_status = getattr(analysis_result, "status", IngestionStatus.COMPLETED) or IngestionStatus.COMPLETED
             final_batches = {
@@ -624,8 +756,9 @@ class IngestionPipeline(BaseAgent):
                         multiverse_id=multiverse_id,
                         universe_id=universe_id,
                         analysis_result=analysis_result,
+                        source_id=source_id,
                     )
-                except Exception as canon_exc:
+                except Exception as canon_exc:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in ingest_file)
                     logger.warning("Auto-canonization failed for job %s: %s", job_id, canon_exc)
 
             if final_status == IngestionStatus.COMPLETED:
@@ -669,6 +802,11 @@ class IngestionPipeline(BaseAgent):
             return final
 
         except Exception as exc:
+            if job_id is not None and await _is_job_cancelled(job_id):
+                # The operator cancelled this run (the cancel endpoint already
+                # recorded it) — never overwrite that status with FAILED (I-17).
+                logger.info("Ingestion stopped for cancelled job %s: %s", job_id, exc)
+                raise
             error_msg = _truncate_error(exc)
             # The job record keeps only a one-line message; this log line is
             # the only place the full traceback survives the process.
@@ -706,7 +844,7 @@ class IngestionPipeline(BaseAgent):
                             extracted_at=datetime.now(UTC),
                         ),
                     )
-                except Exception:
+                except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in ingest_file)
                     logger.warning("Failed to update document %s status to FAILED", doc_id)
             if job_id is not None:
                 try:
@@ -728,7 +866,7 @@ class IngestionPipeline(BaseAgent):
                             last_error=last_error,
                         ),
                     )
-                except Exception:
+                except Exception:  # noqa: BLE001  # reason: boundary logs and degrades gracefully (in ingest_file)
                     logger.warning("Failed to update job %s status to FAILED", job_id)
             # Preserve the uploaded source + object on failure so the user can
             # still see the book in the library and retry ingestion later.
@@ -829,6 +967,7 @@ class IngestionPipeline(BaseAgent):
         object_key: str,
         file_size_bytes: int,
         content_hash: str | None = None,
+        owner_id: str | None = None,
     ) -> UUID:
         """Create a Document record in MongoDB and return its ID."""
         response = mongodb_create_document(
@@ -841,6 +980,7 @@ class IngestionPipeline(BaseAgent):
                 minio_ref=object_key,
                 file_size_bytes=file_size_bytes,
                 content_hash=content_hash,
+                owner_id=owner_id,
             )
         )
         return response.doc_id
@@ -852,6 +992,8 @@ class IngestionPipeline(BaseAgent):
         multiverse_id: UUID,
         universe_id: UUID | None,
         analysis_result: Any,
+        source_id: UUID | None = None,
+        story_id: UUID | None = None,
     ) -> tuple[int, int]:
         """Run the ingest-time canonization step.
 
@@ -903,6 +1045,7 @@ class IngestionPipeline(BaseAgent):
             return 0, 0
 
         keeper = CanonKeeper(agent_id=f"canonize-{job_id}")
+        source_ids = [source_id] if source_id is not None else None
 
         if not _auto_canonize_enabled():
             # ── Default: enqueue for human review ────────────────────────
@@ -914,6 +1057,8 @@ class IngestionPipeline(BaseAgent):
             result = await keeper.bulk_enqueue_proposals(
                 proposals,
                 ingestion_job_id=job_id,
+                source_ids=source_ids,
+                story_id=story_id,
             )
             errors = len(result.get("errors", []))
             return result.get("enqueued", 0), errors
@@ -933,6 +1078,7 @@ class IngestionPipeline(BaseAgent):
         result = await keeper.bulk_commit_proposals(
             proposals,
             universe_id=universe_id,
+            source_ids=source_ids,
             contradiction_check=True,
         )
         committed = result["committed"]
